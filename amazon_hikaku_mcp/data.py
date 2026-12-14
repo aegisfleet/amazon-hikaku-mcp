@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import time
@@ -33,6 +34,7 @@ URLS = {
     "catalog_deals_index": f"{BASE}/catalog-deals-index.json",
 }
 TTL_SECONDS = 3600
+logger = logging.getLogger(__name__)
 
 
 def nfkc(value: object) -> str:
@@ -67,6 +69,7 @@ def _parse_jsonish(value: object) -> dict:
 # their citation target.
 
 CATALOG_TTL_SECONDS = 3600
+logger = logging.getLogger(__name__)
 CATALOG_MISS_TTL_SECONDS = 60
 
 _ASIN_RE = re.compile(r"^[A-Z0-9]{10}$")
@@ -398,7 +401,12 @@ def spec_value_matches(spec_value: str, condition: str) -> bool:
     return False
 
 
-def build_products(index_items: list, summary_items: list, mcp_items: list | None) -> list[dict]:
+def build_products(
+    index_items: list,
+    summary_items: list,
+    mcp_items: list | None,
+    defer_desc_morphs: bool = False,
+) -> list[dict]:
     """Merge the three product sources into unified records keyed by ASIN.
 
     index.json is the richest source but has no brand; products-summary.json
@@ -479,15 +487,31 @@ def build_products(index_items: list, summary_items: list, mcp_items: list | Non
         record["_title_morphs"] = title_morphs
         record["_type_morphs"] = type_morphs
         record["_brandcat_morphs"] = brandcat_morphs
-        record["_morphs_b"] = (
-            title_morphs
-            | brandcat_morphs
-            | morphs_of(
-                nfkc(" ".join([record["description"], str(item.get("specs") or "")]))
-            )
+        desc_text = nfkc(
+            " ".join([record["description"], str(item.get("specs") or "")])
         )
+        if defer_desc_morphs:
+            # Description/spec tokenization is most of the build cost.
+            # Serve first with title/brand/category morphs plus substring
+            # matching over the full haystack, then enrich in background.
+            record["_morphs_b"] = title_morphs | brandcat_morphs
+            record["_desc_morphs_pending"] = desc_text
+        else:
+            record["_morphs_b"] = title_morphs | brandcat_morphs | morphs_of(desc_text)
         products.append(record)
     return products
+
+
+def enrich_desc_morphs(products: list[dict]) -> int:
+    """Add deferred description/spec morphemes in place; returns count."""
+    enriched = 0
+    for record in products:
+        pending = record.pop("_desc_morphs_pending", None)
+        if pending is None:
+            continue
+        record["_morphs_b"] = record.get("_morphs_b", _EMPTY) | morphs_of(pending)
+        enriched += 1
+    return enriched
 
 
 def build_deals(deal_items: list) -> list[dict]:
@@ -975,6 +999,8 @@ class DataStore:
         self._catalog_attempted_at = 0.0
         self._catalog_stale = False
         self._catalog_refresh_task: asyncio.Task | None = None
+        self._enrich_task: asyncio.Task | None = None
+        self.load_timings: dict = {}
 
     # -- loading ---------------------------------------------------------
     async def _fetch(self, client: httpx.AsyncClient, key: str, optional: bool = False):
@@ -1010,28 +1036,39 @@ class DataStore:
         it loads lazily via ensure_catalog_fresh() instead of blocking
         every cold start and hourly refresh.
         """
+        load_started = time.perf_counter()
         async with self._client() as client:
             (
                 index,
-                summary,
                 deals,
                 catgroups,
                 brandgroups,
                 mcp_products,
             ) = await asyncio.gather(
                 self._fetch(client, "index"),
-                self._fetch(client, "summary"),
                 self._fetch(client, "deals"),
                 self._fetch(client, "categorygroups"),
                 self._fetch(client, "brandgroups"),
                 self._fetch(client, "mcp_products", optional=True),
             )
+            # mcp-products.json carries brand/rationale/gift fields and
+            # index.json carries the rest, so products-summary.json is
+            # only a fallback when the MCP dataset is unavailable.
+            summary = []
+            summary_skipped = bool(mcp_products)
+            if not summary_skipped:
+                summary = await self._fetch(client, "summary")
+        fetch_seconds = time.perf_counter() - load_started
         # Morphological analysis is CPU-bound; keep it off the event loop so
         # initialize / health / other requests stay responsive while loading.
+        build_started = time.perf_counter()
         products, built_deals = await asyncio.gather(
-            asyncio.to_thread(build_products, index, summary, mcp_products),
+            asyncio.to_thread(
+                build_products, index, summary, mcp_products, True
+            ),
             asyncio.to_thread(build_deals, deals),
         )
+        build_seconds = time.perf_counter() - build_started
         self.products = products
         self.by_asin = {p["asin"]: p for p in products}
         self.deals = built_deals
@@ -1055,6 +1092,41 @@ class DataStore:
         self.source = "mcp-products" if mcp_products else "index+summary"
         self._loaded_at = time.time()
         self.fetched_at = datetime.now(timezone.utc).isoformat()
+        self.load_timings = {
+            "fetch_seconds": round(fetch_seconds, 3),
+            "build_seconds": round(build_seconds, 3),
+            "total_seconds": round(time.perf_counter() - load_started, 3),
+            "summary_skipped": summary_skipped,
+            "desc_morphs_enriched": False,
+        }
+        logger.info("core data loaded %s", self.load_timings)
+        self._schedule_desc_enrichment(products)
+
+    def _schedule_desc_enrichment(self, products: list[dict]) -> None:
+        if self._enrich_task is not None and not self._enrich_task.done():
+            self._enrich_task.cancel()
+
+        async def _run() -> None:
+            started = time.perf_counter()
+            try:
+                enriched = await asyncio.to_thread(enrich_desc_morphs, products)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("description morph enrichment failed")
+                return
+            if self.products is products:
+                self.load_timings["desc_morphs_enriched"] = True
+                self.load_timings["enrich_seconds"] = round(
+                    time.perf_counter() - started, 3
+                )
+            logger.info(
+                "description morphs enriched count=%s seconds=%.3f",
+                enriched,
+                time.perf_counter() - started,
+            )
+
+        self._enrich_task = asyncio.create_task(_run())
 
     async def _refresh_core(self) -> None:
         async with self._lock:
@@ -1100,6 +1172,7 @@ class DataStore:
             ),
             "catalog_products": len(self.catalog_products),
             "catalog_stale": self._catalog_stale,
+            "load_timings": dict(self.load_timings),
         }
 
     def start_warmup(self) -> None:

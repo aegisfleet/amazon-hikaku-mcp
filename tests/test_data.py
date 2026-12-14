@@ -1247,3 +1247,39 @@ def test_product_summary_compact_omits_heavy_fields():
     assert "description" not in compact and "image" not in compact
     assert compact["citation"] == full["citation"]
     assert compact["score_label"] == full["score_label"]
+
+
+def test_deferred_desc_morphs_enrich_later():
+    from amazon_hikaku_mcp.data import enrich_desc_morphs
+
+    products = build_products(INDEX, SUMMARY, None, defer_desc_morphs=True)
+    assert "_desc_morphs_pending" in products[0]
+    before = products[0]["_morphs_b"]
+    assert enrich_desc_morphs(products) == len(products)
+    assert "_desc_morphs_pending" not in products[0]
+    assert before <= products[0]["_morphs_b"]
+
+
+def test_load_skips_summary_when_mcp_products_available():
+    store = DataStore()
+    fetched = []
+
+    async def fake_fetch(client, key, optional=False):
+        fetched.append(key)
+        return {
+            "index": INDEX,
+            "summary": SUMMARY,
+            "deals": DEALS,
+            "categorygroups": {},
+            "brandgroups": {},
+            "mcp_products": [
+                {"asin": "B000TEST01", "brand": "Anker"},
+                {"asin": "B000TEST02", "brand": "エレコム"},
+            ],
+        }[key]
+
+    store._fetch = fake_fetch
+    asyncio.run(store._load())
+    assert "summary" not in fetched
+    assert store.load_timings["summary_skipped"] is True
+    assert store.status()["load_timings"]["total_seconds"] >= 0
