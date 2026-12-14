@@ -1283,3 +1283,53 @@ def test_load_skips_summary_when_mcp_products_available():
     assert "summary" not in fetched
     assert store.load_timings["summary_skipped"] is True
     assert store.status()["load_timings"]["total_seconds"] >= 0
+
+
+def test_search_morphs_do_not_combine_across_fields_or_negation():
+    index = [
+        {
+            "asin": "B000BED001",
+            "title": "夏用敷きパッド",
+            "categories": ["マットレス・布団・毛布"],
+            "summary": "冷感敷きパッド",
+            "price_value": 1750,
+            "score": 80,
+            "in_stock": True,
+            "specs": "other_specs:お手入れ:乾燥機・塩素系漂白剤の使用不可",
+            "specs_json": "{}",
+        },
+        {
+            "asin": "B000DRY001",
+            "title": "電気衣類乾燥機",
+            "categories": ["衣類乾燥機"],
+            "summary": "衣類乾燥機",
+            "price_value": 50000,
+            "score": 84,
+            "in_stock": True,
+            "specs": "other_specs:コース:標準 / ふとん・毛布",
+            "specs_json": "{}",
+        },
+        {
+            "asin": "B000FUT001",
+            "title": "カラリエmini TURBO",
+            "categories": ["アイロン・衣類スチーマー"],
+            "summary": "アイリスオーヤマのふとん乾燥機。布団2組を同時に乾燥できる。",
+            "price_value": 14200,
+            "score": 75,
+            "in_stock": True,
+            "specs": "",
+            "specs_json": "{}",
+        },
+    ]
+    summary = [
+        {"asin": x["asin"], "brand": "テスト", "category": x["categories"][0],
+         "price": x["price_value"], "score": x["score"]}
+        for x in index
+    ]
+    store = DataStore()
+    store.products = build_products(index, summary, None, defer_desc_morphs=True)
+    store.by_asin = {p["asin"]: p for p in store.products}
+    hits = store.search(query="布団乾燥機", min_score=0, limit=20)
+    assert [p["asin"] for p in hits] == ["B000FUT001"]
+    hits = store.search(query="乾燥機", min_score=0, limit=20)
+    assert "B000BED001" not in [p["asin"] for p in hits]

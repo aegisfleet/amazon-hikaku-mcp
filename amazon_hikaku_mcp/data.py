@@ -303,9 +303,10 @@ def build_catalog_products(
                 "savings_percentage": savings if savings > 0 else None,
                 "in_stock": catalog_in_stock(item),
                 "_haystack": nfkc(text),
-                # Title is the expensive part to tokenize; derive the full
-                # set from title morphs plus the short brand/category text
-                # instead of tokenizing the title a second time.
+                "_morph_segments": [
+                    morphs_of(title),
+                    morphs_of(f"{brand} {category}"),
+                ],
                 "_morphs_b": morphs_of(title) | morphs_of(f"{brand} {category}"),
                 "_title_morphs": morphs_of(title),
             }
@@ -401,6 +402,38 @@ def spec_value_matches(spec_value: str, condition: str) -> bool:
     return False
 
 
+_NEGATION_MARKERS = (
+    "使用不可",
+    "使用禁止",
+    "対応不可",
+    "非対応",
+    "不可",
+    "禁止",
+    "避けて",
+    "避け",
+    "できません",
+    "できない",
+    "対応していません",
+    "対応していない",
+)
+_CLAUSE_SPLIT_RE = re.compile(r"[。！？!?\n/／|、,，;；]+")
+
+
+def positive_text(text: object) -> str:
+    """Text with negated clauses removed for search matching.
+
+    Specs often say things like 「乾燥機・塩素系漂白剤の使用不可」; indexing
+    that clause makes bedding match 乾燥機. Drop only the negated clause,
+    keeping the rest of the description/specs searchable.
+    """
+    clauses = []
+    for clause in _CLAUSE_SPLIT_RE.split(str(text or "")):
+        clause = clause.strip()
+        if clause and not any(marker in clause for marker in _NEGATION_MARKERS):
+            clauses.append(clause)
+    return " ".join(clauses)
+
+
 def build_products(
     index_items: list,
     summary_items: list,
@@ -468,8 +501,8 @@ def build_products(
                     record["brand"],
                     record["category"],
                     " ".join(record["categories"]),
-                    record["description"],
-                    str(item.get("specs") or ""),
+                    positive_text(record["description"]),
+                    positive_text(item.get("specs") or ""),
                 ]
             )
         )
@@ -487,31 +520,48 @@ def build_products(
         record["_title_morphs"] = title_morphs
         record["_type_morphs"] = type_morphs
         record["_brandcat_morphs"] = brandcat_morphs
-        desc_text = nfkc(
-            " ".join([record["description"], str(item.get("specs") or "")])
-        )
+        # Keep morphemes segmented by field. A query's morphemes must
+        # co-occur within one field: otherwise bedding (category 布団)
+        # plus a specs clause mentioning 乾燥機 matches 布団乾燥機, and a
+        # clothes dryer with a ふとん course does too.
+        record["_morph_segments"] = [title_morphs, brandcat_morphs]
+        record["_morphs_b"] = title_morphs | brandcat_morphs
+        pending_texts = [
+            nfkc(positive_text(record["description"])),
+            nfkc(positive_text(item.get("specs") or "")),
+        ]
         if defer_desc_morphs:
             # Description/spec tokenization is most of the build cost.
             # Serve first with title/brand/category morphs plus substring
-            # matching over the full haystack, then enrich in background.
-            record["_morphs_b"] = title_morphs | brandcat_morphs
-            record["_desc_morphs_pending"] = desc_text
+            # matching over the positive haystack; pending segments are
+            # enriched in the background or on demand at query time.
+            record["_desc_morphs_pending"] = pending_texts
         else:
-            record["_morphs_b"] = title_morphs | brandcat_morphs | morphs_of(desc_text)
+            for text in pending_texts:
+                segment = morphs_of(text)
+                record["_morph_segments"].append(segment)
+                record["_morphs_b"] |= segment
         products.append(record)
     return products
 
 
+def enrich_record_morphs(record: dict) -> bool:
+    """Add one record's deferred description/spec segments in place."""
+    pending = record.pop("_desc_morphs_pending", None)
+    if pending is None:
+        return False
+    texts = pending if isinstance(pending, list) else [pending]
+    segments = record.setdefault("_morph_segments", [])
+    for text in texts:
+        segment = morphs_of(text)
+        segments.append(segment)
+        record["_morphs_b"] = record.get("_morphs_b", _EMPTY) | segment
+    return True
+
+
 def enrich_desc_morphs(products: list[dict]) -> int:
     """Add deferred description/spec morphemes in place; returns count."""
-    enriched = 0
-    for record in products:
-        pending = record.pop("_desc_morphs_pending", None)
-        if pending is None:
-            continue
-        record["_morphs_b"] = record.get("_morphs_b", _EMPTY) | morphs_of(pending)
-        enriched += 1
-    return enriched
+    return sum(1 for record in products if enrich_record_morphs(record))
 
 
 def build_deals(deal_items: list) -> list[dict]:
@@ -542,11 +592,16 @@ def build_deals(deal_items: list) -> list[dict]:
                     record["title"],
                     record["brand"],
                     record["category"],
-                    record["description"],
+                    positive_text(record["description"]),
                 ]
             )
         )
-        record["_morphs_b"] = morphs_of(record["_haystack"])
+        record["_morph_segments"] = [
+            morphs_of(nfkc(record["title"])),
+            morphs_of(nfkc(f"{record['brand']} {record['category']}")),
+            morphs_of(nfkc(positive_text(record["description"]))),
+        ]
+        record["_morphs_b"] = frozenset().union(*record["_morph_segments"])
         deals.append(record)
     return deals
 
@@ -787,13 +842,32 @@ def token_matches_record(token: str, record: dict) -> bool:
     """Substring match (as before) OR morpheme-subset match, over the
     token's synonym variants. The morpheme path is what lets 衣類乾燥機
     find 衣類ケア乾燥機 and 布団乾燥機 find ふとん乾燥機."""
-    morphs_b = record.get("_morphs_b") or _EMPTY
     for v in token_variants(token):
         if _variant_matches(v, record["_haystack"]):
             return True
         vb = _variant_morphs(v)
-        if vb and vb <= morphs_b:
+        if not vb:
+            continue
+        segments = record.get("_morph_segments")
+        if segments is None:
+            segments = [record.get("_morphs_b") or _EMPTY]
+        if any(vb <= segment for segment in segments):
             return True
+        pending = record.get("_desc_morphs_pending")
+        if pending:
+            texts = pending if isinstance(pending, list) else [pending]
+            # On-demand enrichment for plausible candidates only: a
+            # compound variant (ふとん乾燥機 for 布団乾燥機) shares at
+            # least one morpheme's surface form with the pending text.
+            trigger = [
+                morph
+                for morph in vb
+                if len(morph) >= 3 and _JP_CHAR.search(morph)
+            ]
+            if trigger and any(morph in text for text in texts for morph in trigger):
+                enrich_record_morphs(record)
+                if any(vb <= segment for segment in record["_morph_segments"]):
+                    return True
     return False
 
 
