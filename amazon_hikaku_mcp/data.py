@@ -906,7 +906,7 @@ def _investigated_ts(record: dict) -> float:
         return 0.0
 
 
-def product_summary(record: dict) -> dict:
+def product_summary(record: dict, detail: str = "full") -> dict:
     summary = {
         "asin": record["asin"],
         "title": record["title"],
@@ -916,13 +916,16 @@ def product_summary(record: dict) -> dict:
         "score": record["score"],
         "score_label": f"独自スコア {record['score']}点",
         "price_label": f"参考価格 {record['price']:,}円（データ更新時点）" if record["price"] else "価格未取得",
-        "description": record["description"],
         "in_stock": record["in_stock"],
-        "image": record["image"],
         "detail_url": record["detail_url"],
         "citation": f"[詳細レポート]({record['detail_url']})",
         "last_investigated": record["last_investigated"],
     }
+    if detail != "compact":
+        summary["description"] = record["description"]
+        summary["image"] = record["image"]
+    if record.get("variation_count", 1) > 1:
+        summary["variation_count"] = record["variation_count"]
     if record.get("gift_suitable"):
         occasions = gift_labels(record.get("gift_occasions") or [], GIFT_OCCASION_LABELS)
         recipients = gift_labels(record.get("gift_recipients") or [], GIFT_RECIPIENT_LABELS)
@@ -931,8 +934,9 @@ def product_summary(record: dict) -> dict:
             parts.append(f"シーン: {'・'.join(occasions)}")
         if recipients:
             parts.append(f"相手: {'・'.join(recipients)}")
-        summary["gift_occasions"] = occasions
-        summary["gift_recipients"] = recipients
+        if detail != "compact":
+            summary["gift_occasions"] = occasions
+            summary["gift_recipients"] = recipients
         summary["gift_label"] = (
             f"ギフト候補（{'／'.join(parts)}）" if parts else "ギフト候補"
         )
@@ -1081,6 +1085,22 @@ class DataStore:
                     self.stale = True
 
         self._refresh_task = asyncio.create_task(_run())
+
+    def status(self) -> dict:
+        """Machine-readable load state for /health diagnostics."""
+        return {
+            "data_loaded": bool(self.products),
+            "data_loading": bool(
+                self._refresh_task is not None and not self._refresh_task.done()
+            ),
+            "catalog_loaded": self._catalog_loaded,
+            "catalog_loading": bool(
+                self._catalog_refresh_task is not None
+                and not self._catalog_refresh_task.done()
+            ),
+            "catalog_products": len(self.catalog_products),
+            "catalog_stale": self._catalog_stale,
+        }
 
     def start_warmup(self) -> None:
         """Begin loading core data without blocking the current request.
@@ -1286,16 +1306,40 @@ class DataStore:
         offset = max(0, offset)
         return full[offset : offset + max(1, min(limit, 20))]
 
-    def search_page(self, *args, limit: int = 8, offset: int = 0, **kwargs) -> dict:
+    def search_page(
+        self, *args, limit: int = 8, offset: int = 0, diversify: bool = True, **kwargs
+    ) -> dict:
         """Like search(), but also returns the total match count, a has_more
         flag and facets (brands / categories / price range of the full match
-        set) so clients can offer concrete refinement options to the user."""
+        set) so clients can offer concrete refinement options to the user.
+
+        With diversify (default), color/size variations sharing a
+        parent_asin collapse to their best-ranked representative, annotated
+        with variation_count, so near-duplicates do not crowd out genuinely
+        different candidates. total/facets describe the diversified set;
+        raw_total keeps the uncollapsed match count."""
         full = self._filter_sorted(*args, **kwargs)
+        raw_total = len(full)
+        if diversify:
+            representatives: dict[str, dict] = {}
+            diversified: list[dict] = []
+            for record in full:
+                parent = record.get("parent_asin") or ""
+                if parent and parent in representatives:
+                    representatives[parent]["variation_count"] += 1
+                    continue
+                item = dict(record)
+                item["variation_count"] = 1
+                if parent:
+                    representatives[parent] = item
+                diversified.append(item)
+            full = diversified
         offset = max(0, offset)
         items = full[offset : offset + max(1, min(limit, 20))]
         return {
             "items": items,
             "total": len(full),
+            "raw_total": raw_total,
             "has_more": offset + len(items) < len(full),
             "facets": self.facets_of(full),
         }

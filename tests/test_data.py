@@ -1218,3 +1218,32 @@ def test_catalog_loads_lazily_and_serves_stale_while_refreshing():
         await store._catalog_refresh_task
 
     asyncio.run(scenario())
+
+
+def test_search_page_diversifies_parent_variations():
+    store = make_store()
+    variant = dict(store.products[0])
+    variant["asin"] = "B000TEST03"
+    variant["parent_asin"] = "B000PARENT"
+    store.products[0]["parent_asin"] = "B000PARENT"
+    store.products.append(variant)
+
+    page = store.search_page(query="ワイヤレスイヤホン", min_score=0)
+    assert page["total"] == 1
+    assert page["raw_total"] == 2
+    assert page["items"][0]["variation_count"] == 2
+
+    raw = store.search_page(query="ワイヤレスイヤホン", min_score=0, diversify=False)
+    assert raw["total"] == 2
+
+
+def test_product_summary_compact_omits_heavy_fields():
+    from amazon_hikaku_mcp.data import product_summary
+
+    store = make_store()
+    full = product_summary(store.products[0])
+    compact = product_summary(store.products[0], detail="compact")
+    assert "description" in full and "image" in full
+    assert "description" not in compact and "image" not in compact
+    assert compact["citation"] == full["citation"]
+    assert compact["score_label"] == full["score_label"]
