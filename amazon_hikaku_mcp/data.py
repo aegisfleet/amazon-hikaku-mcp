@@ -1396,6 +1396,24 @@ class DataStore:
                     return {child}
         return None
 
+    def category_keyword(self, category: str | None) -> str | None:
+        """The display name behind a category argument, for keyword use.
+
+        The uninvestigated catalog carries no site taxonomy, so a
+        category-only search can only reach it by keyword. Resolves a
+        child name to itself and a parent name/slug to the parent name;
+        unknown arguments return None (no keyword, no fallback)."""
+        if not category:
+            return None
+        target = nfkc(category)
+        for parent, info in self.categorygroups.items():
+            if target in (nfkc(parent), nfkc((info or {}).get("slug"))):
+                return parent
+            for child in (info or {}).get("categories") or []:
+                if target == nfkc(child):
+                    return child
+        return None
+
     def brand_predicate(self, brand: str | None):
         if not brand:
             return None
@@ -1495,6 +1513,7 @@ class DataStore:
         self,
         query: str | None = None,
         brand: str | None = None,
+        exclude_brand: str | None = None,
         min_price: int | None = None,
         max_price: int | None = None,
         in_stock_only: bool = True,
@@ -1509,9 +1528,18 @@ class DataStore:
         Sudachi morpheme-subset over title/brand/Amazon category, synonym
         and brand-alias expansion via token_matches_record). Ranking is
         title relevance first, then freshest price snapshot — there is no
-        score to rank by, by design."""
+        score to rank by, by design.
+
+        With no narrowing condition at all (no query, brand, sale_type,
+        badged_only or min_savings) this returns nothing: price bounds
+        alone would pass most of the catalog and surface discount-sorted
+        noise unrelated to the caller's intent (observed live
+        2026-12-14: a category+spec search returned Kindle comics)."""
         tokens = nfkc(query).split() if query else []
+        if not tokens and not brand and not sale_type and not badged_only and not min_savings:
+            return {"items": [], "total": 0}
         brand_ok = self.brand_predicate(brand)
+        brand_excluded = self.brand_predicate(exclude_brand)
         badge_needle = nfkc(sale_type) if sale_type else ""
         matched: list[dict] = []
         for rec in self.catalog_products:
@@ -1522,6 +1550,8 @@ class DataStore:
             if min_price is not None and rec["price"] < min_price:
                 continue
             if brand_ok is not None and not brand_ok(rec):
+                continue
+            if brand_excluded is not None and brand_excluded(rec):
                 continue
             if badged_only and not rec.get("deal_badge"):
                 continue
@@ -1595,8 +1625,22 @@ class DataStore:
             for k, v in (p.get("specs") or {}).items():
                 counts[k] += 1
                 sv = str(v)
-                if len(sv) <= 40:
+                if k == "その他":
+                    # その他 is a "label: value / label: value" free-text
+                    # bundle, usually far over the sample length cap, so
+                    # whole values never sampled (empty sample_values
+                    # observed live 2026-12-14). Sample the segments —
+                    # they are exactly what spec_filters matches against.
+                    for segment in sv.split("/"):
+                        segment = segment.strip()
+                        if segment and len(segment) <= 40:
+                            samples.setdefault(k, Counter())[segment] += 1
+                elif len(sv) <= 40:
                     samples.setdefault(k, Counter())[sv] += 1
+                elif k not in samples:
+                    # Keep at least one (truncated) example per key so
+                    # sample_values is never empty for an existing key.
+                    samples.setdefault(k, Counter())[sv[:40] + "…"] += 1
         return {
             "category": category,
             "products_in_scope": total,
@@ -1864,9 +1908,12 @@ class DataStore:
         product types (冷蔵庫・洗濯機・大型 holds refrigerators, washers
         and dryers), so when the target's title yields product-type
         morphemes (see type_morphs_of), the pool is filtered to products
-        sharing at least one type morpheme, with multi-morpheme overlaps
-        ranked first — a clothes dryer then returns dryers and
-        washer-dryers, never a refrigerator. When no candidate shares a
+        sharing type morphemes, with multi-morpheme overlaps ranked
+        first — a clothes dryer then returns dryers and washer-dryers,
+        never a refrigerator. A single shared morpheme counts only when
+        it is the target's most pool-common type morpheme, so modifier
+        words （ボール in ボールグリップ vs ボールエンド) do not pull in
+        other product types. When no candidate shares a
         type morpheme (common for the その他 catch-all categories, whose
         pools are small grab-bags), the result falls back to the plain
         category pool and says so via match_basis="category_fallback",
@@ -1895,11 +1942,35 @@ class DataStore:
         limit = max(1, min(limit, 20))
         target_types = target.get("_type_morphs") or _EMPTY
         if target_types:
+            # A single shared morpheme is only trusted when it is the
+            # target's most pool-common type morpheme (the type noun
+            # recurs across the pool; modifiers and colors do not).
+            # Observed live 2026-12-14: ベッセル ボールグリップドライバー
+            # {ボール, グリップ, ドライバー} matched a hex wrench on
+            # ボール alone (pool DF 6% vs ドライバー 13%). Measured pool
+            # DFs the same day: 冷蔵庫 74% vs シルバー-class colors far
+            # lower, 乾燥機/衣類 88% vs ホワイト 29% — a flat DF floor
+            # would keep color matches, the relative rule does not.
+            # Multi-morpheme overlaps are always trusted. If the rule
+            # would empty the typed set, keep it unfiltered rather than
+            # degrade to the whole-pool category fallback.
+            df = {
+                m: sum(1 for p in candidates if m in (p.get("_type_morphs") or _EMPTY))
+                for m in target_types
+            }
+            max_df = max(df.values())
             typed = []
+            weak = []
             for p in candidates:
-                overlap = len((p.get("_type_morphs") or _EMPTY) & target_types)
-                if overlap >= 1:
-                    typed.append((overlap, p))
+                shared = (p.get("_type_morphs") or _EMPTY) & target_types
+                if len(shared) >= 2 or (
+                    len(shared) == 1 and df[next(iter(shared))] == max_df
+                ):
+                    typed.append((len(shared), p))
+                elif shared:
+                    weak.append((len(shared), p))
+            if not typed:
+                typed = weak
             if typed:
                 if max_price is None and target["price"]:
                     lo, hi = target["price"] * 0.5, target["price"] * 1.5

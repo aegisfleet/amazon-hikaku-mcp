@@ -713,6 +713,40 @@ def test_spec_key_stats():
     assert scoped["products_in_scope"] == 1
 
 
+def test_spec_key_stats_sonota_samples_segments():
+    # その他 values are long "label: value / ..." bundles; whole values
+    # exceed the sample cap, so segments are sampled instead
+    # (2026-12-14: 衣類乾燥機 その他 sample_values was []).
+    long_sonota = "乾燥容量: 9.0kg / 設置タイプ: ガス式 / 排湿方式: 排湿筒方式 / 操作パネル: ダイヤル式"
+    index = [
+        {
+            "asin": "B000SPEC01",
+            "title": "テスト 衣類乾燥機",
+            "categories": ["衣類乾燥機"],
+            "summary": "",
+            "price_value": 100000,
+            "score": 85,
+            "image": "",
+            "in_stock": True,
+            "availability": "在庫あり。",
+            "last_investigated": "2026-12-14T00:00:00+09:00",
+            "specs_json": {"その他": long_sonota, "素材": "あ" * 60},
+            "permalink": "/b000spec01/",
+        }
+    ]
+    summary = [
+        {"asin": "B000SPEC01", "brand": "テスト", "category": "衣類乾燥機", "price": 100000, "score": 85}
+    ]
+    store = DataStore()
+    store.products = build_products(index, summary, None)
+    store.by_asin = {p["asin"]: p for p in store.products}
+    store.categorygroups = {}
+    keys = {k["key"]: k for k in store.spec_key_stats("衣類乾燥機")["spec_keys"]}
+    assert "乾燥容量: 9.0kg" in keys["その他"]["sample_values"]
+    # A key whose values are all over the cap still gets one example.
+    assert keys["素材"]["sample_values"]
+
+
 def test_relaxation_suggests_dropping_spec_filter():
     store = make_store()
     suggestions = store.relaxation_suggestions(
@@ -884,6 +918,28 @@ def test_similar_products_fallback_when_title_has_no_type_morphs():
     assert result["items"]
 
 
+def test_similar_products_modifier_only_overlap_drops():
+    # 2026-12-14 live case: ボールグリップドライバー matched a hex wrench
+    # on the modifier ボール alone. Single-morpheme overlap counts only
+    # for the target's most pool-common type morpheme （ドライバー here).
+    store = _store_with_titles(
+        [
+            ("ベッセル ボールグリップドライバー 220", "手動工具"),  # B000MORPH0 target
+            ("ベッセル ボールグリップドライバー +1×100", "手動工具"),  # overlap 3
+            ("ラチェットドライバーセット 41点", "手動工具"),  # ドライバー only
+            ("電動ドライバー 充電式", "手動工具"),  # ドライバー only
+            ("精密ドライバー 6本組", "手動工具"),  # ドライバー only
+            ("六角棒レンチ 26本セット ボールエンド", "手動工具"),  # ボール only: noise
+        ]
+    )
+    result = store.similar_products("B000MORPH0", limit=5)
+    assert result["match_basis"] == "title_type"
+    asins = [p["asin"] for p in result["items"]]
+    assert "B000MORPH5" not in asins
+    assert result["total"] == 4
+    assert asins[0] == "B000MORPH1"  # multi-morpheme overlap first
+
+
 # -- extended catalog (get_price support) ------------------------------------
 
 def test_extract_asin_variants():
@@ -1029,8 +1085,29 @@ def test_search_catalog_matches_compound_variants_and_filters():
     assert store.search_catalog(query="乾燥機", brand="パナソニック")["total"] == 1
     assert store.search_catalog(query="乾燥機", max_price=50000)["total"] == 0
     assert store.search_catalog(query="乾燥機", max_price=50000, in_stock_only=False)["total"] == 1
-    # No query returns everything searchable (subject to stock/price rules).
-    assert store.search_catalog()["total"] == 1
+    # exclude_brand applies to the catalog side too (alias-aware).
+    assert store.search_catalog(query="乾燥機", exclude_brand="パナソニック")["total"] == 0
+
+
+def test_search_catalog_unnarrowed_returns_nothing():
+    store = _catalog_store()
+    # No query/brand/sale condition: price bounds alone must not pass the
+    # whole catalog (2026-12-14: category+spec search surfaced comics).
+    assert store.search_catalog()["total"] == 0
+    assert store.search_catalog(min_price=100, max_price=100000)["total"] == 0
+    assert store.search_catalog(in_stock_only=False)["total"] == 0
+    # Any single narrowing condition re-enables the search.
+    assert store.search_catalog(brand="パナソニック")["total"] == 1
+    assert store.search_catalog(badged_only=True)["total"] == 0  # narrowed, just no badges
+
+
+def test_category_keyword_resolution():
+    store = make_store()
+    assert store.category_keyword("ワイヤレスイヤホン") == "ワイヤレスイヤホン"
+    assert store.category_keyword("オーディオ") == "オーディオ"
+    assert store.category_keyword("audio") == "オーディオ"
+    assert store.category_keyword("存在しないカテゴリ") is None
+    assert store.category_keyword(None) is None
 
 
 def test_catalog_summary_shape_and_no_amazon_url():

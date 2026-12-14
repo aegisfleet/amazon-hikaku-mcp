@@ -677,29 +677,35 @@ async def main() -> int:
                   f"price_as_of={(data or {}).get('price_as_of')} stale={(data or {}).get('price_stale')}")
 
             # S45: sale_type filters the uninvestigated fallback by badge
+            # S45-S47 use タイムセール, not 厳選目玉商品: the latter can
+            # legitimately have zero fresh items outside big sales
+            # (observed 2026-12-14), which made these checks fail on
+            # data, not on code.
             data, _s, err, _t = await call(
                 session, "search_products",
-                {"sale_type": "厳選目玉商品", "min_score": 0},
+                {"sale_type": "タイムセール", "min_score": 0},
             )
             items = (data or {}).get("uninvestigated_results") or []
             ok = (
                 not err
                 and (data or {}).get("uninvestigated_total", 0) >= 1
                 and len(items) >= 1
-                and all("厳選目玉商品" in (i.get("deal_badge") or "") for i in items)
+                and all("タイムセール" in (i.get("deal_badge") or "") for i in items)
                 and all(i.get("investigated") is False for i in items)
             )
-            check("S45 sale_type=厳選目玉商品 returns badged uninvestigated items",
+            check("S45 sale_type=タイムセール returns badged uninvestigated items",
                   bool(ok), f"total={(data or {}).get('uninvestigated_total')}")
 
-            # S46: get_price surfaces badge + savings for uninvestigated items
+            # S46: get_price surfaces badge + savings for uninvestigated
+            # items (ASIN taken from S45's live results).
+            probe_asin = items[0]["asin"] if items else "B08T5CR7YV"
             data, _s, err, _t = await call(
-                session, "get_price", {"asin_or_url": "B08T5CR7YV"},
+                session, "get_price", {"asin_or_url": probe_asin},
             )
             ok = (
                 not err
                 and (data or {}).get("investigated") is False
-                and (data or {}).get("deal_badge") == "厳選目玉商品"
+                and bool((data or {}).get("deal_badge"))
                 and isinstance((data or {}).get("savings_percentage"), int)
             )
             check("S46 get_price returns deal_badge/savings for uninvestigated",
@@ -708,14 +714,14 @@ async def main() -> int:
 
             # S47: get_deals carries an uninvestigated sale section
             data, _s, err, _t = await call(
-                session, "get_deals", {"sale_type": "厳選目玉商品"},
+                session, "get_deals", {"sale_type": "タイムセール"},
             )
             items = (data or {}).get("uninvestigated_results") or []
             ok = (
                 not err
                 and (data or {}).get("uninvestigated_total", 0) >= 1
                 and len(items) >= 1
-                and all("厳選目玉商品" in (i.get("deal_badge") or "") for i in items)
+                and all("タイムセール" in (i.get("deal_badge") or "") for i in items)
                 and all(i.get("investigated") is False for i in items)
             )
             check("S47 get_deals uninvestigated sale section", bool(ok),
@@ -732,6 +738,67 @@ async def main() -> int:
             )
             check("S48 get_price deal_access_type passthrough", bool(ok),
                   f"access={(data or {}).get('deal_access_type')}")
+
+            # S49: category+spec search without query must not leak the
+            # whole catalog into uninvestigated_results (2026-12-14:
+            # uninvestigated_total was 28285 with Kindle comics). The
+            # category name is used as the catalog keyword instead.
+            data, _s, err, _t = await call(
+                session, "search_products",
+                {"category": "衣類乾燥機", "spec_filters": {"容量": ">=9kg"}},
+            )
+            uninv = (data or {}).get("uninvestigated_results") or []
+            ok = (
+                not err
+                and (data or {}).get("uninvestigated_total", 0) < 1000
+                and all("乾燥" in i["title"] for i in uninv)
+            )
+            check("S49 no-query fallback stays on-category", bool(ok),
+                  f"uninv_total={(data or {}).get('uninvestigated_total')}")
+
+            # S50: similar products must not match on a modifier morpheme
+            # alone (ボールグリップドライバー vs ボールエンド六角棒レンチ).
+            data, _s, err, _t = await call(
+                session, "find_similar_products", {"asin": "B000TG8OM6"},
+            )
+            sim_asins = [i["asin"] for i in (data or {}).get("products") or []]
+            ok = (
+                not err
+                and (data or {}).get("match_basis") == "title_type"
+                and "B0776C2D6H" not in sim_asins
+            )
+            check("S50 similar modifier-only overlap dropped", bool(ok),
+                  f"asins={sim_asins}")
+
+            # S51: get_price on an investigated ASIN mirrors get_product's
+            # sale fields (deal_badge / savings_percentage).
+            dp, _s, err1, _t = await call(
+                session, "get_price", {"asin_or_url": "B0F89WH1KY"},
+            )
+            dg, _s, err2, _t = await call(
+                session, "get_product", {"asin": "B0F89WH1KY"},
+            )
+            ok = (
+                not err1 and not err2
+                and (dp or {}).get("deal_badge") == (dg or {}).get("deal_badge")
+                and (dp or {}).get("savings_percentage")
+                == (dg or {}).get("savings_percentage")
+            )
+            check("S51 get_price investigated sale fields", bool(ok),
+                  f"badge={(dp or {}).get('deal_badge')}")
+
+            # S52: list_spec_keys その他 samples come from segments, never
+            # an empty list for an existing key.
+            data, _s, err, _t = await call(
+                session, "list_spec_keys", {"category": "衣類乾燥機"},
+            )
+            sonota = next(
+                (k for k in (data or {}).get("spec_keys") or [] if k["key"] == "その他"),
+                None,
+            )
+            ok = not err and sonota is not None and bool(sonota["sample_values"])
+            check("S52 spec その他 sample_values non-empty", bool(ok),
+                  f"samples={(sonota or {}).get('sample_values', [])[:2]}")
 
             # E3: oversized limit is clamped
             data, size, err, dt = await call(session, "search_products", {"query": "イヤホン", "limit": 100})

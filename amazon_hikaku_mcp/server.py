@@ -145,6 +145,10 @@ async def search_products(
     応答に uninvestigated_results が含まれることがある。これは当サイト未調査の
     商品の参考情報（最大5件）で、スコアは無く、価格は price_as_of 時点の参考価格、
     出典は各商品の catalog_url。調査済みの候補とは分けて提示すること。
+    未調査分はキーワード・ブランド・セールバッジでしか絞れないため、
+    query / brand / sale_type のいずれも無い検索では付かない（category のみの
+    検索ではカテゴリ名をキーワードとして未調査分を引く）。カテゴリ・スペック・
+    ギフト・除外カテゴリの条件は未調査分には適用されない。
     未調査分には、セール中の商品に deal_badge（セールバッジ。取得から24時間
     以内のものだけ）と savings_percentage（割引率。price_as_of 時点の参考値）
     が付くことがある。deal_access_type が付く場合はセールの参加条件
@@ -180,11 +184,22 @@ async def search_products(
         spec_filters=spec_filters,
     )
     extra: dict = {}
-    if include_uninvestigated or page["total"] <= 3 or sale_type:
+    # The uninvestigated catalog has no site taxonomy, specs or gift
+    # attributes, so it can only be narrowed by keyword / brand /
+    # sale badge. Without any of those it must not fire at all: a
+    # category+spec search once returned discount-sorted Kindle
+    # comics as "uninvestigated results" (2026-12-14). A category-only
+    # search reaches the catalog through the category's display name
+    # as a keyword instead.
+    catalog_query = query or store.category_keyword(category)
+    if (include_uninvestigated or page["total"] <= 3 or sale_type) and (
+        catalog_query or brand or sale_type
+    ):
         await store.ensure_catalog_fresh()
         catalog = store.search_catalog(
-            query=query,
+            query=catalog_query,
             brand=brand,
+            exclude_brand=exclude_brand,
             min_price=min_price,
             max_price=max_price,
             in_stock_only=in_stock_only,
@@ -196,11 +211,17 @@ async def search_products(
                 catalog_summary(r) for r in catalog["items"]
             ]
             extra["uninvestigated_total"] = catalog["total"]
-            extra["uninvestigated_note"] = (
+            note = (
                 "uninvestigated_results は当サイト未調査の参考情報です（スコアなし）。"
                 "価格は price_as_of 時点の参考価格で、出典は各商品の catalog_url です。"
                 "調査済みの候補を優先し、未調査分はその旨を明示して分けて提示してください。"
             )
+            if category or spec_filters or recipient or occasion or exclude_category:
+                note += (
+                    "未調査分にはカテゴリ・スペック・ギフト・除外カテゴリの条件は"
+                    "適用されておらず、キーワード一致で抽出しています。"
+                )
+            extra["uninvestigated_note"] = note
     if page["total"] <= 3:
         extra["suggestions"] = store.relaxation_suggestions(
             query=query,
@@ -284,7 +305,7 @@ async def get_price(asin_or_url: str) -> dict:
 
     調査済み商品はスコア・詳細ページへの出典付きで返し、未調査商品は
     サイトのキャッシュデータから価格の参考値（取得日時つき）を返す。
-    未調査商品でも、取得時点でセール中だった場合は deal_badge（セール
+    調査済み・未調査とも、セール中だった場合は deal_badge（セール
     バッジ）と savings_percentage（割引率）が付くことがある。
     「この商品いくら？」という価格だけを知りたい相談のためのツール。
     """
@@ -305,6 +326,10 @@ async def get_price(asin_or_url: str) -> dict:
                 "investigated": True,
                 "in_stock": record["in_stock"],
                 "availability": record["availability"],
+                # Same sale fields get_product returns, so a price
+                # lookup does not hide an ongoing sale (2026-12-14).
+                "savings_percentage": record["savings_percentage"],
+                "deal_badge": store.deal_badge_of(record["asin"]),
             }
         )
         return store.envelope(**detail)
