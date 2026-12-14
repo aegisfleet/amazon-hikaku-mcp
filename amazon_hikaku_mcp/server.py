@@ -112,6 +112,8 @@ async def search_products(
     spec_filters: dict[str, str] | None = None,
     include_uninvestigated: bool = False,
     sale_type: str | None = None,
+    detail: str = "full",
+    diversify: bool = True,
 ) -> dict:
     """商品を検索する。query はキーワード（空白区切りでAND）、category は子カテゴリ名・親カテゴリ名・親スラッグのいずれでも可、brand はブランド名またはブランドグループ名（日英表記ゆれは自動で吸収する）。exclude_brand は除外したいブランド名（表記ゆれは同様に吸収する）。exclude_category は除外したいカテゴリ名（子・親・親スラッグのいずれでも可。親を指定すると配下の子カテゴリをすべて除外する）。
 
@@ -148,6 +150,10 @@ async def search_products(
     が付くことがある。deal_access_type が付く場合はセールの参加条件
     （PRIME_EXCLUSIVE = プライム会員限定）を示す。
 
+    detail="compact" は説明文・画像等を省いた軽量応答。diversify は既定で
+    同一 parent_asin の色・容量違いを代表1件に畳み variation_count を付ける
+    （total_count は畳んだ後の件数、raw_total_count は畳む前の件数）。
+
     sale_type は未調査分のセールバッジでの絞り込み（例: "厳選目玉商品"、
     "タイムセール"）。指定すると未調査分が必ず付き、バッジにその文字列を含む
     商品だけに絞られる。調査済み側の絞り込みには使わない（調査済みのセール
@@ -155,6 +161,7 @@ async def search_products(
     """
     await store.ensure_fresh()
     page = store.search_page(
+        diversify=diversify,
         query=query,
         category=category,
         brand=brand,
@@ -214,7 +221,8 @@ async def search_products(
         total_count=page["total"],
         has_more=page["has_more"],
         facets=page["facets"],
-        products=[product_summary(p) for p in page["items"]],
+        raw_total_count=page["raw_total"],
+        products=[product_summary(p, detail=detail) for p in page["items"]],
         **extra,
     )
 
@@ -398,8 +406,11 @@ async def find_similar_products(
 
 
 @mcp.tool(annotations=READONLY)
-async def list_categories() -> dict:
-    """親カテゴリ→子カテゴリの階層と、各子カテゴリの掲載件数を返す。"""
+async def list_categories(detail: str = "full") -> dict:
+    """親カテゴリ→子カテゴリの階層と、各子カテゴリの掲載件数を返す。
+
+    detail="compact" は子カテゴリを省き、親カテゴリと件数だけを返す軽量応答。
+    """
     await store.ensure_fresh()
     counts: dict[str, int] = defaultdict(int)
     for p in store.products:
@@ -410,14 +421,15 @@ async def list_categories() -> dict:
             {"name": child, "count": counts.get(child, 0)}
             for child in (info or {}).get("categories") or []
         ]
-        parents.append(
-            {
-                "name": parent,
-                "slug": (info or {}).get("slug") or "",
-                "product_count": sum(c["count"] for c in children),
-                "children": children,
-            }
-        )
+        entry = {
+            "name": parent,
+            "slug": (info or {}).get("slug") or "",
+            "product_count": sum(c["count"] for c in children),
+            "child_count": len(children),
+        }
+        if detail != "compact":
+            entry["children"] = children
+        parents.append(entry)
     return store.envelope(notes=False, parents=parents)
 
 
@@ -606,6 +618,9 @@ async def root(_: Request) -> PlainTextResponse:
 # never reaches the container, so the health endpoint lives at "/health".
 @mcp.custom_route("/health", methods=["GET"])
 async def healthz(_: Request) -> JSONResponse:
+    # A health probe also warms the core data, so a client that checks
+    # /health before connecting does not pay the full cold load later.
+    store.start_warmup()
     return JSONResponse(
         {
             "status": "ok",
@@ -613,6 +628,7 @@ async def healthz(_: Request) -> JSONResponse:
             "deals": len(store.deals),
             "data_stale": store.stale,
             "data_fetched_at": store.fetched_at,
+            **store.status(),
         }
     )
 
@@ -756,7 +772,18 @@ class GuardMiddleware:
         while hits and hits[0] < cutoff:
             hits.popleft()
         if len(hits) >= RATE_LIMIT_PER_MINUTE:
-            response = JSONResponse({"error": "rate limit"}, status_code=429)
+            response = JSONResponse(
+                {
+                    "error": "rate limit",
+                    "detail": (
+                        f"上限は {RATE_LIMIT_PER_MINUTE} req/min（IP単位）です。"
+                        "少し待ってから再試行してください。認証や設定の問題ではありません。"
+                    ),
+                    "retry_after_seconds": 60,
+                },
+                status_code=429,
+                headers={"Retry-After": "60"},
+            )
             await response(scope, receive, guarded_send)
             return
         hits.append(now)
