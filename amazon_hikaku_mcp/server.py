@@ -174,6 +174,7 @@ async def search_products(
     )
     extra: dict = {}
     if include_uninvestigated or page["total"] <= 3 or sale_type:
+        await store.ensure_catalog_fresh()
         catalog = store.search_catalog(
             query=query,
             brand=brand,
@@ -501,6 +502,7 @@ async def get_deals(
         limit=limit,
         offset=offset,
     )
+    await store.ensure_catalog_fresh()
     catalog = store.search_catalog(
         query=query,
         brand=brand,
@@ -713,6 +715,11 @@ class GuardMiddleware:
             await self.app(scope, receive, send)
             return
 
+        if scope.get("path") == "/mcp":
+            # Usually initialize: start the core data load now so it
+            # overlaps the client's setup round trips. Non-blocking.
+            store.start_warmup()
+
         response_started = False
 
         async def guarded_send(message):
@@ -776,8 +783,9 @@ class GuardMiddleware:
 
 
 def build_app():
-    # Data loads lazily on the first tool call (single-flight in DataStore);
-    # no startup warm-up so the container answers health checks immediately.
+    # Core data warm-up starts on the first /mcp request without blocking
+    # it, so health checks still answer immediately. The large
+    # uninvestigated catalog loads only when a result actually needs it.
     app = mcp.streamable_http_app()
     app.add_middleware(GuardMiddleware)
     return app

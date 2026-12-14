@@ -300,7 +300,10 @@ def build_catalog_products(
                 "savings_percentage": savings if savings > 0 else None,
                 "in_stock": catalog_in_stock(item),
                 "_haystack": nfkc(text),
-                "_morphs_b": morphs_of(text),
+                # Title is the expensive part to tokenize; derive the full
+                # set from title morphs plus the short brand/category text
+                # instead of tokenizing the title a second time.
+                "_morphs_b": morphs_of(title) | morphs_of(f"{brand} {category}"),
                 "_title_morphs": morphs_of(title),
             }
         )
@@ -465,14 +468,22 @@ def build_products(index_items: list, summary_items: list, mcp_items: list | Non
         record["_title_n"] = nfkc(record["title"])
         record["_brand_n"] = nfkc(record["brand"])
         record["_cat_n"] = nfkc(record["category"])
-        record["_morphs_b"] = morphs_of(record["_haystack"])
-        record["_title_morphs"] = morphs_of(record["_title_n"])
-        record["_type_morphs"] = type_morphs_of(record["_title_n"])
-        record["_brandcat_morphs"] = morphs_of(
+        title_morphs, type_morphs = morphs_and_type_of(record["_title_n"])
+        brandcat_morphs = morphs_of(
             nfkc(
                 " ".join(
                     [record["brand"], record["category"], " ".join(record["categories"])]
                 )
+            )
+        )
+        record["_title_morphs"] = title_morphs
+        record["_type_morphs"] = type_morphs
+        record["_brandcat_morphs"] = brandcat_morphs
+        record["_morphs_b"] = (
+            title_morphs
+            | brandcat_morphs
+            | morphs_of(
+                nfkc(" ".join([record["description"], str(item.get("specs") or "")]))
             )
         )
         products.append(record)
@@ -649,6 +660,7 @@ def _tokenizer():
     return _TOKENIZER
 
 
+@lru_cache(maxsize=8192)
 def morphs_of(text: str) -> frozenset:
     """Normalized morpheme set of a text (Sudachi SplitMode B). Empty
     when Sudachi is unavailable. Mode B only, deliberately: mode A
@@ -677,6 +689,34 @@ _TYPE_STOP = frozenset(
     }
 )
 _JP_CHAR = re.compile(r"[぀-ヿ一-鿿]")
+
+
+def morphs_and_type_of(text: str) -> tuple[frozenset, frozenset]:
+    """(all morphemes, product-type morphemes) from one tokenization pass."""
+    tok = _tokenizer()
+    if tok is None or not text:
+        return _EMPTY, _EMPTY
+    from sudachipy import SplitMode
+
+    with _TOKENIZE_LOCK:
+        tokens = tok.tokenize(text, SplitMode.B)
+    morphs = frozenset(
+        nfkc(m.normalized_form())
+        for m in tokens
+        if m.part_of_speech()[0] not in _STOP_POS and m.normalized_form()
+    )
+    type_morphs = set()
+    for m in tokens:
+        pos = m.part_of_speech()
+        if pos[0] != "名詞" or pos[1] not in ("普通名詞", "一般"):
+            continue
+        value = nfkc(m.normalized_form())
+        if len(value) < 2 or value in _TYPE_STOP or not _JP_CHAR.search(value):
+            continue
+        if re.fullmatch(r"[0-9.]+", value):
+            continue
+        type_morphs.add(value)
+    return morphs, frozenset(type_morphs)
 
 
 def type_morphs_of(text: str) -> frozenset:
@@ -924,6 +964,13 @@ class DataStore:
         self._catalog_cache: dict[str, tuple[float, dict | None]] = {}
         self._catalog_lock = asyncio.Lock()
         self.catalog_products: list[dict] = []
+        self._refresh_task: asyncio.Task | None = None
+        self._catalog_index_lock = asyncio.Lock()
+        self._catalog_loaded = False
+        self._catalog_loaded_at = 0.0
+        self._catalog_attempted_at = 0.0
+        self._catalog_stale = False
+        self._catalog_refresh_task: asyncio.Task | None = None
 
     # -- loading ---------------------------------------------------------
     async def _fetch(self, client: httpx.AsyncClient, key: str, optional: bool = False):
@@ -952,6 +999,13 @@ class DataStore:
         return httpx.AsyncClient(**kwargs)
 
     async def _load(self) -> None:
+        """Load the core investigated-product data only.
+
+        The uninvestigated catalog index is much larger than the core data
+        and is only needed for fallback / uninvestigated-deals results, so
+        it loads lazily via ensure_catalog_fresh() instead of blocking
+        every cold start and hourly refresh.
+        """
         async with self._client() as client:
             (
                 index,
@@ -960,8 +1014,6 @@ class DataStore:
                 catgroups,
                 brandgroups,
                 mcp_products,
-                catalog_index,
-                catalog_deals_index,
             ) = await asyncio.gather(
                 self._fetch(client, "index"),
                 self._fetch(client, "summary"),
@@ -969,17 +1021,16 @@ class DataStore:
                 self._fetch(client, "categorygroups"),
                 self._fetch(client, "brandgroups"),
                 self._fetch(client, "mcp_products", optional=True),
-                self._fetch(client, "catalog_index", optional=True),
-                self._fetch(client, "catalog_deals_index", optional=True),
             )
-        products = build_products(index, summary, mcp_products)
+        # Morphological analysis is CPU-bound; keep it off the event loop so
+        # initialize / health / other requests stay responsive while loading.
+        products, built_deals = await asyncio.gather(
+            asyncio.to_thread(build_products, index, summary, mcp_products),
+            asyncio.to_thread(build_deals, deals),
+        )
         self.products = products
         self.by_asin = {p["asin"]: p for p in products}
-        deals_map = build_deals_map(catalog_deals_index or [], set(self.by_asin))
-        self.catalog_products = build_catalog_products(
-            catalog_index or [], set(self.by_asin), deals_map
-        )
-        self.deals = build_deals(deals)
+        self.deals = built_deals
         self.categorygroups = catgroups or {}
         self.brandgroups = []
         for name, info in (brandgroups or {}).items():
@@ -1001,15 +1052,12 @@ class DataStore:
         self._loaded_at = time.time()
         self.fetched_at = datetime.now(timezone.utc).isoformat()
 
-    async def ensure_fresh(self) -> None:
-        now = time.time()
-        if self.products and now - self._loaded_at < TTL_SECONDS:
-            return
-        if now - self._attempted_at < 60 and self.products:
-            return  # recent failed attempt; serve stale rather than hammering
+    async def _refresh_core(self) -> None:
         async with self._lock:
             if self.products and time.time() - self._loaded_at < TTL_SECONDS:
                 return
+            if self.products and time.time() - self._attempted_at < 60:
+                return  # recent failed attempt; serve stale rather than hammering
             self._attempted_at = time.time()
             try:
                 await self._load()
@@ -1018,6 +1066,104 @@ class DataStore:
                 if not self.products:
                     raise
                 self.stale = True
+
+    def _schedule_core_refresh(self) -> None:
+        if self._refresh_task is not None and not self._refresh_task.done():
+            return
+
+        async def _run() -> None:
+            try:
+                await self._refresh_core()
+            except Exception:
+                # Warm-up / background refresh failures are retried by the
+                # next tool call; never crash the server for them.
+                if self.products:
+                    self.stale = True
+
+        self._refresh_task = asyncio.create_task(_run())
+
+    def start_warmup(self) -> None:
+        """Begin loading core data without blocking the current request.
+
+        Called on the first /mcp request (usually initialize), so the load
+        overlaps the client's initialize / tools-list round trips instead
+        of starting only when the first tool is invoked.
+        """
+        if self.products and time.time() - self._loaded_at < TTL_SECONDS:
+            return
+        self._schedule_core_refresh()
+
+    async def ensure_fresh(self) -> None:
+        if self.products and time.time() - self._loaded_at < TTL_SECONDS:
+            return
+        if self.products:
+            # Stale-while-revalidate: an hourly refresh must not make the
+            # first search after expiry wait for a full reload.
+            self._schedule_core_refresh()
+            return
+        await self._refresh_core()
+
+    async def _load_catalog(self) -> None:
+        async with self._client() as client:
+            catalog_index, catalog_deals_index = await asyncio.gather(
+                self._fetch(client, "catalog_index", optional=True),
+                self._fetch(client, "catalog_deals_index", optional=True),
+            )
+        deals_map = build_deals_map(catalog_deals_index or [], set(self.by_asin))
+        self.catalog_products = await asyncio.to_thread(
+            build_catalog_products,
+            catalog_index or [],
+            set(self.by_asin),
+            deals_map,
+        )
+        self._catalog_loaded = True
+        self._catalog_loaded_at = time.time()
+        self._catalog_stale = catalog_index is None
+
+    async def _refresh_catalog(self) -> None:
+        async with self._catalog_index_lock:
+            if (
+                self._catalog_loaded
+                and time.time() - self._catalog_loaded_at < TTL_SECONDS
+            ):
+                return
+            if (
+                self._catalog_loaded
+                and time.time() - self._catalog_attempted_at < 60
+            ):
+                return
+            self._catalog_attempted_at = time.time()
+            try:
+                await self._load_catalog()
+            except Exception:
+                if not self._catalog_loaded:
+                    # The catalog is an optional fallback; degrade to no
+                    # uninvestigated results instead of failing the tool.
+                    self.catalog_products = []
+                    self._catalog_loaded = True
+                    self._catalog_loaded_at = time.time()
+                self._catalog_stale = True
+
+    def _schedule_catalog_refresh(self) -> None:
+        if (
+            self._catalog_refresh_task is not None
+            and not self._catalog_refresh_task.done()
+        ):
+            return
+        self._catalog_refresh_task = asyncio.create_task(self._refresh_catalog())
+
+    async def ensure_catalog_fresh(self) -> None:
+        """Load the uninvestigated catalog only when a result needs it."""
+        await self.ensure_fresh()
+        if (
+            self._catalog_loaded
+            and time.time() - self._catalog_loaded_at < TTL_SECONDS
+        ):
+            return
+        if self._catalog_loaded:
+            self._schedule_catalog_refresh()
+            return
+        await self._refresh_catalog()
 
     async def catalog_record(self, asin: str) -> dict | None:
         """One record from the extended catalog shards, or None.
