@@ -1149,3 +1149,72 @@ def test_deals_map_join_controls_badges():
     assert normalize_catalog_record(raw)["deal_access_type"] == "PRIME_EXCLUSIVE"
     raw["deal_access_type"] = "ALL"
     assert "deal_access_type" not in normalize_catalog_record(raw)
+
+
+def test_ensure_fresh_serves_stale_while_refreshing():
+    import time
+
+    store = make_store()
+    store._loaded_at = time.time() - 7200
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_load():
+        started.set()
+        await release.wait()
+        store._loaded_at = time.time()
+
+    store._load = slow_load
+
+    async def scenario():
+        # Expired data is served immediately; refresh runs in background.
+        await asyncio.wait_for(store.ensure_fresh(), timeout=1)
+        await asyncio.wait_for(started.wait(), timeout=1)
+        assert store._refresh_task is not None
+        assert not store._refresh_task.done()
+        release.set()
+        await store._refresh_task
+
+    asyncio.run(scenario())
+
+
+def test_catalog_loads_lazily_and_serves_stale_while_refreshing():
+    import time
+
+    store = make_store()
+    store._loaded_at = time.time()
+    calls = []
+
+    async def fake_fetch(_client, key, optional=False):
+        calls.append(key)
+        return CATALOG_INDEX if key == "catalog_index" else []
+
+    store._fetch = fake_fetch
+
+    async def scenario():
+        assert store.catalog_products == []
+        await store.ensure_catalog_fresh()
+        assert calls == ["catalog_index", "catalog_deals_index"]
+        assert store.search_catalog(query="衣類乾燥機")["total"] == 1
+
+        # Once loaded, expiry refreshes in the background instead of
+        # blocking the next fallback search.
+        store._catalog_loaded_at = time.time() - 7200
+        store._catalog_attempted_at = time.time() - 7200
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_catalog_load():
+            started.set()
+            await release.wait()
+            store._catalog_loaded_at = time.time()
+
+        store._load_catalog = slow_catalog_load
+        await asyncio.wait_for(store.ensure_catalog_fresh(), timeout=1)
+        await asyncio.wait_for(started.wait(), timeout=1)
+        assert store._catalog_refresh_task is not None
+        assert not store._catalog_refresh_task.done()
+        release.set()
+        await store._catalog_refresh_task
+
+    asyncio.run(scenario())
