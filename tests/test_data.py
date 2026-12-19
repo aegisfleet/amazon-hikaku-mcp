@@ -1410,3 +1410,72 @@ def test_search_morphs_do_not_combine_across_fields_or_negation():
     assert [p["asin"] for p in hits] == ["B000FUT001"]
     hits = store.search(query="乾燥機", min_score=0, limit=20)
     assert "B000BED001" not in [p["asin"] for p in hits]
+
+
+def test_seller_fields_amazon_direct_and_unknown():
+    from amazon_hikaku_mcp.data import product_summary
+
+    index = [
+        {
+            "asin": "B000SELL01", "title": "直販品", "categories": ["家電"],
+            "summary": "s", "price_value": 1000, "score": 80, "in_stock": True,
+            "last_investigated": "2026-12-01T00:00:00+09:00", "specs_json": "{}",
+            "seller_name": "Amazon.co.jp", "is_amazon_direct": True,
+            "seller_as_of": "2026-12-19T09:00:00+09:00",
+        },
+        {
+            "asin": "B000SELL02", "title": "公式ストア品", "categories": ["家電"],
+            "summary": "s", "price_value": 2000, "score": 80, "in_stock": True,
+            "last_investigated": "2026-12-01T00:00:00+09:00", "specs_json": "{}",
+            "seller_name": "メーカー日本法人 公式ストア",
+            "seller_as_of": "2026-12-19T09:00:00+09:00",
+        },
+        {
+            "asin": "B000SELL03", "title": "販売元なし", "categories": ["家電"],
+            "summary": "s", "price_value": 3000, "score": 80, "in_stock": True,
+            "last_investigated": "2026-12-01T00:00:00+09:00", "specs_json": "{}",
+        },
+    ]
+    products = build_products(index, [], None)
+    by_asin = {p["asin"]: product_summary(p) for p in products}
+    direct = by_asin["B000SELL01"]
+    assert direct["seller_name"] == "Amazon.co.jp"
+    assert direct["is_amazon_direct"] is True
+    assert direct["seller_unknown"] is False
+    assert "Amazon直販" in direct["seller_label"]
+    assert "2026年12月19日時点" in direct["seller_label"]
+    official = by_asin["B000SELL02"]
+    assert official["is_amazon_direct"] is False
+    assert official["seller_unknown"] is False
+    unknown = by_asin["B000SELL03"]
+    assert unknown["seller_name"] is None
+    assert unknown["is_amazon_direct"] is None
+    assert unknown["seller_unknown"] is True
+    assert unknown["seller_label"] == "販売元：不明"
+    # compact keeps seller fields (decision-critical, small)
+    compact = product_summary(products[0], detail="compact")
+    assert compact["seller_name"] == "Amazon.co.jp"
+
+
+def test_seller_fields_catalog_and_get_price_shape():
+    raw = {
+        "asin": "B000SELL09", "title": "未調査品", "brand": "B", "price": 5000,
+        "price_as_of": "2026-12-18T00:00:00+09:00",
+        "seller_name": "Amazon.co.jp", "is_amazon_direct": True,
+        "seller_as_of": "2026-12-18T00:00:00+09:00",
+        "detail_page_url": "https://www.amazon.co.jp/dp/B000SELL09?tag=x-22",
+    }
+    out = normalize_catalog_record(raw)
+    assert out["seller_name"] == "Amazon.co.jp"
+    assert out["is_amazon_direct"] is True
+    assert "detail_page_url" not in out
+    records = build_catalog_products(
+        [{**raw, "investigated": False, "availability": "在庫あり。"}], set()
+    )
+    summary = catalog_summary(records[0])
+    assert summary["seller_unknown"] is False
+    assert summary["seller_as_of"] == "2026-12-18T00:00:00+09:00"
+    # absent seller stays explicitly unknown
+    raw2 = {k: v for k, v in raw.items() if not k.startswith("seller")
+            and k != "is_amazon_direct"}
+    assert normalize_catalog_record(raw2)["seller_unknown"] is True

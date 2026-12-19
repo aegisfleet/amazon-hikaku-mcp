@@ -220,6 +220,7 @@ MCP Prompts に対応したクライアントでは、買い物相談のワー�
 > [!NOTE]
 > - データは [amazon-hikaku.com](https://www.amazon-hikaku.com/) の公開調査結果に基づき、サーバー側で **1時間ごと** に自動更新されます。
 > - 価格は各商品の **データ更新時点の参考価格** です。最新価格・在庫は出典リンク先の詳細ページでご確認ください。
+> - 販売元は `seller_name` / `is_amazon_direct`（Amazon.co.jp 直販のみ true。メーカー公式ストア等とは区別）/ `seller_as_of`（取得時点）で返ります。取得できていない商品は `seller_unknown: true` と明示され、公式販売とは扱えません。
 > - 検索対象はサイトで調査済みの商品のみであり、Amazon.co.jp の全商品を網羅するものではありません。
 > - 本プロジェクトは Amazon 公式ではなく、[ポちのAmazon商品徹底比較.com](https://www.amazon-hikaku.com/) 運営者による独立したサービスです。
 

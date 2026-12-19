@@ -124,6 +124,49 @@ def _price_stale(iso: object, days: int = PRICE_STALE_DAYS) -> bool:
     return datetime.now(timezone.utc) - dt > timedelta(days=days)
 
 
+def _seller_fields(*sources: dict) -> dict:
+    """Seller (販売元) fields from the first source that carries them.
+
+    Accepts snake_case (index/catalog JSON) and camelCase (deals JSON).
+    is_amazon_direct is True only for Amazon.co.jp itself — a manufacturer
+    official store keeps its seller_name and is_amazon_direct=False, so the
+    two are never conflated. When no source knows the seller, the result is
+    an explicit unknown mark, never a blank that could read as official.
+    """
+    name = ""
+    direct = None
+    as_of = ""
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        if not name:
+            name = str(src.get("seller_name") or src.get("sellerName") or "").strip()
+        if direct is None:
+            for key in ("is_amazon_direct", "isAmazonDirect"):
+                if isinstance(src.get(key), bool):
+                    direct = src[key]
+                    break
+        if not as_of:
+            as_of = str(src.get("seller_as_of") or src.get("sellerAsOf") or "").strip()
+    if name and direct is None:
+        direct = name == "Amazon.co.jp"
+    if not name and direct is True:
+        name = "Amazon.co.jp"
+    known = bool(name)
+    if known:
+        label = f"販売元：{name}" + ("（Amazon直販）" if direct else "")
+        date_label = _price_date_label(as_of)
+        label += f"（{date_label}時点）" if date_label else "（取得時点不明）"
+    else:
+        label = "販売元：不明"
+    return {
+        "seller_name": name or None,
+        "is_amazon_direct": direct if known else None,
+        "seller_as_of": as_of or None,
+        "seller_unknown": not known,
+        "seller_label": label,
+    }
+
 def normalize_catalog_record(raw: dict) -> dict:
     """Shape one catalog-data record for a get_price response.
 
@@ -157,6 +200,7 @@ def normalize_catalog_record(raw: dict) -> dict:
             "価格は price_as_of 時点の参考値で、最新の価格は Amazon で確認してください。"
         ),
     }
+    out.update(_seller_fields(raw))
     if price is not None:
         date_label = _price_date_label(price_as_of)
         out["price_label"] = f"参考価格 {price:,}円" + (
@@ -298,6 +342,7 @@ def build_catalog_products(
                 "image": item.get("image") or "",
                 "amazon_category": category,
                 "price_as_of": item.get("price_as_of") or "",
+                **_seller_fields(item),
                 "deal_badge": deal_badge,
                 "deal_access_type": deal_access_type,
                 "savings_percentage": savings if savings > 0 else None,
@@ -333,6 +378,7 @@ def catalog_summary(record: dict) -> dict:
         "catalog_url": catalog_url,
         "citation": f"[{record['title']}（未調査）]({catalog_url})",
     }
+    out.update(_seller_fields(record))
     date_label = _price_date_label(record["price_as_of"])
     if date_label:
         out["price_label"] = f"参考価格 {record['price']:,}円（{date_label}時点）"
@@ -485,6 +531,7 @@ def build_products(
             "availability": item.get("availability") or "",
             "last_investigated": item.get("last_investigated") or "",
             "savings_percentage": item.get("savings_percentage"),
+            **_seller_fields(item, extra, summ),
             "parent_asin": item.get("parent_asin") or "",
             "specs": specs,
             "score_rationale": extra.get("score_rationale"),
@@ -585,6 +632,7 @@ def build_deals(deal_items: list) -> list[dict]:
             "last_investigated": item.get("lastInvestigated") or "",
             "savings_percentage": _int(item.get("savingsPercentage")),
             "deal_badge": item.get("dealBadge") or "",
+            **_seller_fields(item),
         }
         record["_haystack"] = nfkc(
             " ".join(
@@ -1018,6 +1066,7 @@ def product_summary(record: dict, detail: str = "full") -> dict:
         "detail_url": record["detail_url"],
         "citation": f"[詳細レポート]({record['detail_url']})",
         "last_investigated": record["last_investigated"],
+        **_seller_fields(record),
     }
     if detail != "compact":
         summary["description"] = record["description"]
