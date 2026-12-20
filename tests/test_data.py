@@ -1504,3 +1504,75 @@ def test_seller_no_listing_distinguished_from_unknown():
                                     "availability": "現在在庫切れです。"})
     assert out["seller_no_listing"] is False
     assert out["seller_label"] == "販売元：不明"
+
+
+def test_latest_and_investigated_price_fields():
+    from amazon_hikaku_mcp.data import product_summary
+
+    index = [
+        {
+            "asin": "B000TEST09",
+            "title": "価格テスト商品",
+            "categories": ["家電"],
+            "summary": "テスト",
+            "price_value": 3091,
+            "price_as_of": "2026-12-20T10:18:29+09:00",
+            "investigated_price": "¥3,980",
+            "investigated_price_value": 3980,
+            "investigated_price_as_of": "2026-12-01",
+            "score": 88,
+            "image": "",
+            "in_stock": True,
+            "availability": "在庫あり。",
+            "last_investigated": "2026-12-01",
+            "specs_json": "{}",
+            "permalink": "/b000test09/",
+        }
+    ]
+    products = build_products(index, [], None)
+    summary = product_summary(products[0])
+    assert summary["price"] == 3091
+    assert summary["price_as_of"] == "2026-12-20T10:18:29+09:00"
+    assert summary["price_label"] == "参考価格 3,091円（2026年12月20日時点）"
+    assert summary["investigated_price"] == 3980
+    assert summary["investigated_price_as_of"] == "2026-12-01"
+    assert summary["investigated_price_label"] == "調査時価格 3,980円（2026年12月01日調査時点）"
+    assert summary["price_change_from_investigated_pct"] == -22.3
+    # compact でも数値と日付は保持される
+    compact = product_summary(products[0], detail="compact")
+    assert compact["investigated_price"] == 3980
+    assert compact["price_as_of"] == "2026-12-20T10:18:29+09:00"
+
+
+def test_investigated_price_from_mcp_products_and_deals_camel():
+    from amazon_hikaku_mcp.data import deal_summary, product_summary
+
+    mcp_items = [
+        {
+            "asin": "B000TEST01",
+            "brand": "Anker",
+            "score_rationale": None,
+            "price_as_of": "2026-12-20T00:00:00.000Z",
+            "investigated_price": 6980,
+            "investigated_price_as_of": "2026-11-22",
+        }
+    ]
+    products = build_products(INDEX, SUMMARY, mcp_items)
+    summary = product_summary(products[0])
+    assert summary["investigated_price"] == 6980
+    assert summary["price_as_of"] == "2026-12-20T00:00:00.000Z"
+
+    deals = build_deals(
+        [
+            {
+                **DEALS[0],
+                "priceAsOf": "2026-12-20T10:00:00+09:00",
+                "investigatedPriceRaw": 5980,
+                "investigatedPriceAsOf": "2026-11-22",
+            }
+        ]
+    )
+    deal = deal_summary(deals[0])
+    assert deal["price_as_of"] == "2026-12-20T10:00:00+09:00"
+    assert deal["investigated_price"] == 5980
+    assert deal["price_change_from_investigated_pct"] == -33.4

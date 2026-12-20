@@ -190,6 +190,54 @@ def _seller_fields(*sources: dict) -> dict:
         "seller_label": label,
     }
 
+def _parse_price_value(value: object) -> int:
+    """Numeric price from a number or a string like '¥3,980' / '1.2万円'."""
+    if isinstance(value, (int, float)):
+        return _int(value)
+    text = str(value or "")
+    digits = re.sub(r"[^0-9.]", "", text)
+    if not digits:
+        return 0
+    try:
+        base = float(digits)
+    except ValueError:
+        return 0
+    multiplier = 10000 if "万" in text else 1000 if "千" in text else 1
+    return int(round(base * multiplier))
+
+
+def _price_fields(*sources: dict) -> dict:
+    """Latest-price timestamp + investigation-time price from any source.
+
+    price_as_of is when the latest price was fetched (cache snapshot).
+    investigated_price is the price on the investigation date
+    (investigated_price_as_of, date precision only) — never the current
+    price. Accepts snake_case (index/mcp-products) and camelCase (deals).
+    """
+    price_as_of = ""
+    investigated_price = 0
+    investigated_as_of = ""
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        if not price_as_of:
+            price_as_of = str(src.get("price_as_of") or src.get("priceAsOf") or "").strip()
+        if not investigated_price:
+            for key in ("investigated_price_value", "investigatedPriceRaw", "investigated_price", "investigatedPrice"):
+                investigated_price = _parse_price_value(src.get(key))
+                if investigated_price:
+                    break
+        if not investigated_as_of:
+            investigated_as_of = str(
+                src.get("investigated_price_as_of") or src.get("investigatedPriceAsOf") or ""
+            ).strip()
+    return {
+        "price_as_of": price_as_of or None,
+        "investigated_price": investigated_price or None,
+        "investigated_price_as_of": investigated_as_of or None,
+    }
+
+
 def normalize_catalog_record(raw: dict) -> dict:
     """Shape one catalog-data record for a get_price response.
 
@@ -555,6 +603,7 @@ def build_products(
             "last_investigated": item.get("last_investigated") or "",
             "savings_percentage": item.get("savings_percentage"),
             **_seller_fields(item, extra, summ),
+            **_price_fields(extra, item, summ),
             "parent_asin": item.get("parent_asin") or "",
             "specs": specs,
             "score_rationale": extra.get("score_rationale"),
@@ -656,6 +705,7 @@ def build_deals(deal_items: list) -> list[dict]:
             "savings_percentage": _int(item.get("savingsPercentage")),
             "deal_badge": item.get("dealBadge") or "",
             **_seller_fields(item),
+            **_price_fields(item),
         }
         record["_haystack"] = nfkc(
             " ".join(
@@ -1076,21 +1126,46 @@ def _investigated_ts(record: dict) -> float:
 
 
 def product_summary(record: dict, detail: str = "full") -> dict:
+    price_fields = _price_fields(record)
+    price_as_of = price_fields["price_as_of"]
+    investigated_price = price_fields["investigated_price"]
+    investigated_as_of = price_fields["investigated_price_as_of"] or (
+        record.get("last_investigated") or None
+    )
+    if record["price"]:
+        date_label = _price_date_label(price_as_of)
+        price_label = f"参考価格 {record['price']:,}円" + (
+            f"（{date_label}時点）" if date_label else "（データ更新時点）"
+        )
+    else:
+        price_label = "価格未取得"
     summary = {
         "asin": record["asin"],
         "title": record["title"],
         "brand": record["brand"],
         "category": record["category"],
         "price": record["price"],
+        "price_as_of": price_as_of,
+        "investigated_price": investigated_price,
+        "investigated_price_as_of": investigated_as_of if investigated_price else None,
         "score": record["score"],
         "score_label": f"独自スコア {record['score']}点",
-        "price_label": f"参考価格 {record['price']:,}円（データ更新時点）" if record["price"] else "価格未取得",
+        "price_label": price_label,
         "in_stock": record["in_stock"],
         "detail_url": record["detail_url"],
         "citation": f"[詳細レポート]({record['detail_url']})",
         "last_investigated": record["last_investigated"],
         **_seller_fields(record),
     }
+    if investigated_price:
+        inv_date_label = _price_date_label(investigated_as_of)
+        summary["investigated_price_label"] = f"調査時価格 {investigated_price:,}円" + (
+            f"（{inv_date_label}調査時点）" if inv_date_label else "（調査時点）"
+        )
+        if record["price"]:
+            summary["price_change_from_investigated_pct"] = round(
+                (record["price"] - investigated_price) / investigated_price * 100, 1
+            )
     if detail != "compact":
         summary["description"] = record["description"]
         summary["image"] = record["image"]
