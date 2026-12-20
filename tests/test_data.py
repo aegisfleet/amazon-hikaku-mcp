@@ -1474,7 +1474,7 @@ def test_seller_fields_catalog_and_get_price_shape():
     )
     summary = catalog_summary(records[0])
     assert summary["seller_unknown"] is False
-    assert summary["seller_as_of"] == "2026-12-18T00:00:00+09:00"
+    assert summary["seller_as_of"] == "2026-12-17T15:00:00.000Z"
     # absent seller stays explicitly unknown
     raw2 = {k: v for k, v in raw.items() if not k.startswith("seller")
             and k != "is_amazon_direct"}
@@ -1532,16 +1532,16 @@ def test_latest_and_investigated_price_fields():
     products = build_products(index, [], None)
     summary = product_summary(products[0])
     assert summary["price"] == 3091
-    assert summary["price_as_of"] == "2026-12-20T10:18:29+09:00"
+    assert summary["price_as_of"] == "2026-12-20T01:18:29.000Z"
     assert summary["price_label"] == "参考価格 3,091円（2026年12月20日時点）"
     assert summary["investigated_price"] == 3980
     assert summary["investigated_price_as_of"] == "2026-12-01"
-    assert summary["investigated_price_label"] == "調査時価格 3,980円（2026年12月01日調査時点）、調査時比-22.3%"
+    assert summary["investigated_price_label"] == "調査時価格 3,980円（2026年12月1日調査時点）、調査時比-22.3%"
     assert summary["price_change_from_investigated_pct"] == -22.3
     # compact でも数値と日付は保持される
     compact = product_summary(products[0], detail="compact")
     assert compact["investigated_price"] == 3980
-    assert compact["price_as_of"] == "2026-12-20T10:18:29+09:00"
+    assert compact["price_as_of"] == "2026-12-20T01:18:29.000Z"
 
 
 def test_investigated_price_from_mcp_products_and_deals_camel():
@@ -1573,7 +1573,7 @@ def test_investigated_price_from_mcp_products_and_deals_camel():
         ]
     )
     deal = deal_summary(deals[0])
-    assert deal["price_as_of"] == "2026-12-20T10:00:00+09:00"
+    assert deal["price_as_of"] == "2026-12-20T01:00:00.000Z"
     assert deal["investigated_price"] == 5980
     assert deal["price_change_from_investigated_pct"] == -33.4
 
@@ -1594,3 +1594,79 @@ def test_previous_price_distinguished_from_investigated():
     assert "直前価格 3,480円" in out["previous_price_label"]
     assert "investigated_price" not in out
     assert "調査時点価格" in out["note"] and "別物" in out["note"]
+
+
+def test_timestamp_format_normalized_across_tools():
+    """get_deals (camelCase +09:00) and get_price/search (Z) must emit the
+    same wire format for the same instant; investigated date is date-only."""
+    from amazon_hikaku_mcp.data import deal_summary, product_summary
+
+    index = [{
+        "asin": "B000TEST11", "title": "書式テスト", "categories": ["家電"],
+        "summary": "t", "price_value": 44000,
+        "price_as_of": "2026-12-20T03:43:15.487Z",
+        "investigated_price_value": 35980,
+        "investigated_price_as_of": "2026-08-08",
+        "score": 80, "image": "", "in_stock": True,
+        "availability": "在庫あり。",
+        "last_investigated": "2026-08-08T00:00:00+09:00",
+        "seller_name": "Amazon.co.jp", "is_amazon_direct": True,
+        "seller_as_of": "2026-12-20T12:43:15.487+09:00",
+        "specs_json": "{}",
+    }]
+    summary = product_summary(build_products(index, [], None)[0])
+    deals = build_deals([{
+        **DEALS[0], "priceRaw": 44000,
+        "priceAsOf": "2026-12-20T12:43:15.487+09:00",
+        "investigatedPriceRaw": 35980,
+        "investigatedPriceAsOf": "2026-08-08T00:00:00+09:00",
+        "lastInvestigated": "2026-08-08T00:00:00+09:00",
+        "sellerName": "Amazon.co.jp", "isAmazonDirect": True,
+        "sellerAsOf": "2026-12-20T03:43:15.487Z",
+    }])
+    deal = deal_summary(deals[0])
+    for field in ("price_as_of", "investigated_price_as_of",
+                  "last_investigated", "seller_as_of"):
+        assert summary[field] == deal[field], field
+    assert summary["price_as_of"] == "2026-12-20T03:43:15.487Z"
+    assert summary["investigated_price_as_of"] == "2026-08-08"
+    assert summary["last_investigated"] == "2026-08-08"
+    # labels: no zero padding on month/day, signed pct
+    assert summary["investigated_price_label"] == \
+        "調査時価格 35,980円（2026年8月8日調査時点）、調査時比+22.3%"
+    assert "2026年12月20日時点" in summary["seller_label"]
+
+
+def test_investigated_price_label_no_change_and_negative():
+    from amazon_hikaku_mcp.data import product_summary
+
+    def summary_for(price, investigated):
+        index = [{
+            "asin": "B000TEST12", "title": "t", "categories": ["家電"],
+            "summary": "t", "price_value": price,
+            "price_as_of": "2026-12-20T00:00:00Z",
+            "investigated_price_value": investigated,
+            "investigated_price_as_of": "2026-09-08",
+            "score": 80, "image": "", "in_stock": True,
+            "availability": "在庫あり。", "last_investigated": "2026-09-08",
+            "specs_json": "{}",
+        }]
+        return product_summary(build_products(index, [], None)[0])
+
+    same = summary_for(3490, 3490)
+    assert same["price_change_from_investigated_pct"] == 0.0
+    assert same["investigated_price_label"] == \
+        "調査時価格 3,490円（2026年9月8日調査時点）、変動なし"
+    down = summary_for(3000, 3490)
+    assert down["investigated_price_label"].endswith("調査時比-14.0%")
+    # previous_price label also drops zero padding
+    out = normalize_catalog_record({
+        "asin": "B000TEST13", "title": "t", "price": 2980,
+        "previous_price": 3480,
+        "price_changed_at": "2026-12-05T00:00:00+09:00",
+        "price_as_of": "2026-12-20T00:00:00+09:00",
+        "availability": "在庫あり。",
+    })
+    assert out["price_changed_at"] == "2026-12-04T15:00:00.000Z"
+    assert out["previous_price_label"] == "直前価格 3,480円（2026年12月5日に現在価格へ変更）"
+    assert out["price_label"] == "参考価格 2,980円（2026年12月20日時点）"

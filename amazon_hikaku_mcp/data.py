@@ -95,15 +95,57 @@ def catalog_shard_key(asin: str) -> str:
     return asin[-2:].upper()
 
 
+_JST = timezone(timedelta(hours=9))
+
+
+def _parse_iso(value: object) -> datetime | None:
+    """Parse an ISO date/datetime from any site JSON source.
+
+    Sources mix UTC 'Z', '+09:00' and date-only forms. Naive datetimes
+    come from the site's JST-based generation, so they are read as JST.
+    Date-only values parse to midnight JST of that date.
+    """
+    if isinstance(value, datetime):
+        dt = value
+    elif value:
+        try:
+            dt = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_JST)
+    return dt
+
+
+def _normalize_datetime(value: object) -> str | None:
+    """One wire format for datetimes: UTC ISO with 'Z' and millis.
+    None when unparseable/missing."""
+    dt = _parse_iso(value)
+    if dt is None:
+        return None
+    utc = dt.astimezone(timezone.utc)
+    return utc.strftime("%Y-%m-%dT%H:%M:%S") + f".{utc.microsecond // 1000:03d}Z"
+
+
+def _normalize_date(value: object) -> str | None:
+    """One wire format for date-precision fields: 'YYYY-MM-DD' (JST date).
+    None when unparseable/missing."""
+    dt = _parse_iso(value)
+    if dt is None:
+        return None
+    return dt.astimezone(_JST).strftime("%Y-%m-%d")
+
+
 def _price_date_label(iso: object) -> str:
-    """'2026-11-26T01:24:32.726Z' -> '2026年11月26日' (JST date)."""
-    if not iso:
+    """'2026-11-26T01:24:32.726Z' -> '2026年11月26日' (JST date,
+    no zero padding on month/day)."""
+    dt = _parse_iso(iso)
+    if dt is None:
         return ""
-    try:
-        dt = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
-    except ValueError:
-        return ""
-    return dt.astimezone(timezone(timedelta(hours=9))).strftime("%Y年%m月%d日")
+    jst = dt.astimezone(_JST)
+    return f"{jst.year}年{jst.month}月{jst.day}日"
 
 
 PRICE_STALE_DAYS = 30
@@ -184,7 +226,7 @@ def _seller_fields(*sources: dict) -> dict:
     return {
         "seller_name": name or None,
         "is_amazon_direct": direct if known else None,
-        "seller_as_of": as_of or None,
+        "seller_as_of": _normalize_datetime(as_of),
         "seller_unknown": not known,
         "seller_no_listing": no_listing,
         "seller_label": label,
@@ -232,9 +274,9 @@ def _price_fields(*sources: dict) -> dict:
                 src.get("investigated_price_as_of") or src.get("investigatedPriceAsOf") or ""
             ).strip()
     return {
-        "price_as_of": price_as_of or None,
+        "price_as_of": _normalize_datetime(price_as_of),
         "investigated_price": investigated_price or None,
-        "investigated_price_as_of": investigated_as_of or None,
+        "investigated_price_as_of": _normalize_date(investigated_as_of),
     }
 
 
@@ -249,7 +291,7 @@ def normalize_catalog_record(raw: dict) -> dict:
     price = _int(price) if price is not None else None
     if price == 0:
         price = None
-    price_as_of = raw.get("price_as_of")
+    price_as_of = _normalize_datetime(raw.get("price_as_of"))
     catalog_url = f"{BASE}/catalog/?asin={asin}"
     out: dict = {
         "found": True,
@@ -298,7 +340,7 @@ def normalize_catalog_record(raw: dict) -> dict:
             f"（{changed_label}に現在価格へ変更）" if changed_label else ""
         )
     if raw.get("price_changed_at"):
-        out["price_changed_at"] = raw["price_changed_at"]
+        out["price_changed_at"] = _normalize_datetime(raw["price_changed_at"])
     return out
 
 
@@ -357,7 +399,7 @@ def build_deals_map(deals_items: list, investigated_asins: set) -> dict:
             "deal_badge": badge,
             "deal_access_type": (item.get("deal_access_type") or "").strip(),
             "savings_percentage": savings if savings > 0 else None,
-            "price_as_of": item.get("price_as_of") or "",
+            "price_as_of": _normalize_datetime(item.get("price_as_of")) or "",
         }
     return out
 
@@ -419,7 +461,7 @@ def build_catalog_products(
                 "availability": item.get("availability") or "",
                 "image": item.get("image") or "",
                 "amazon_category": category,
-                "price_as_of": item.get("price_as_of") or "",
+                "price_as_of": _normalize_datetime(item.get("price_as_of")) or "",
                 **_seller_fields(item),
                 "deal_badge": deal_badge,
                 "deal_access_type": deal_access_type,
@@ -450,7 +492,7 @@ def catalog_summary(record: dict) -> dict:
         "availability": record["availability"],
         "image": record["image"],
         "amazon_category": record["amazon_category"],
-        "price_as_of": record["price_as_of"],
+        "price_as_of": _normalize_datetime(record["price_as_of"]),
         "investigated": False,
         "score": None,
         "catalog_url": catalog_url,
@@ -1136,8 +1178,8 @@ def product_summary(record: dict, detail: str = "full") -> dict:
     price_fields = _price_fields(record)
     price_as_of = price_fields["price_as_of"]
     investigated_price = price_fields["investigated_price"]
-    investigated_as_of = price_fields["investigated_price_as_of"] or (
-        record.get("last_investigated") or None
+    investigated_as_of = price_fields["investigated_price_as_of"] or _normalize_date(
+        record.get("last_investigated")
     )
     if record["price"]:
         date_label = _price_date_label(price_as_of)
@@ -1161,7 +1203,8 @@ def product_summary(record: dict, detail: str = "full") -> dict:
         "in_stock": record["in_stock"],
         "detail_url": record["detail_url"],
         "citation": f"[詳細レポート]({record['detail_url']})",
-        "last_investigated": record["last_investigated"],
+        "last_investigated": _normalize_date(record["last_investigated"])
+        or record["last_investigated"],
         **_seller_fields(record),
     }
     if investigated_price:
@@ -1172,7 +1215,7 @@ def product_summary(record: dict, detail: str = "full") -> dict:
         if record["price"]:
             pct = round((record["price"] - investigated_price) / investigated_price * 100, 1)
             summary["price_change_from_investigated_pct"] = pct
-            label += f"、調査時比{pct:+.1f}%"
+            label += "、変動なし" if record["price"] == investigated_price else f"、調査時比{pct:+.1f}%"
         summary["investigated_price_label"] = label
     if detail != "compact":
         summary["description"] = record["description"]
@@ -1320,7 +1363,7 @@ class DataStore:
             d["brand_group"] = self.brand_group_of(d["brand"])
         self.source = "mcp-products" if mcp_products else "index+summary"
         self._loaded_at = time.time()
-        self.fetched_at = datetime.now(timezone.utc).isoformat()
+        self.fetched_at = _normalize_datetime(datetime.now(timezone.utc))
         self.load_timings = {
             "fetch_seconds": round(fetch_seconds, 3),
             "build_seconds": round(build_seconds, 3),
