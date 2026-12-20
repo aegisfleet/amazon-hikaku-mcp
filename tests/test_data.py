@@ -1479,3 +1479,28 @@ def test_seller_fields_catalog_and_get_price_shape():
     raw2 = {k: v for k, v in raw.items() if not k.startswith("seller")
             and k != "is_amazon_direct"}
     assert normalize_catalog_record(raw2)["seller_unknown"] is True
+
+
+def test_seller_no_listing_distinguished_from_unknown():
+    base = {"asin": "B000SELL10", "title": "t", "brand": "B", "price": 1000,
+            "price_as_of": "2026-12-20T00:00:00+09:00",
+            "seller_as_of": "2026-12-20T09:00:00+09:00"}
+    # explicit has_listing false
+    out = normalize_catalog_record({**base, "has_listing": False,
+                                    "availability": "現在在庫切れです。"})
+    assert out["seller_no_listing"] is True
+    assert out["seller_unknown"] is True
+    assert out["seller_label"] == "販売元：出品なし（2026年12月20日時点）"
+    # legacy: no has_listing, no direct judgment, out of stock
+    out = normalize_catalog_record({**base, "availability": "現在在庫切れです。"})
+    assert out["seller_no_listing"] is True
+    # in stock but seller missing stays unknown, not no-listing
+    out = normalize_catalog_record({**base, "has_listing": True,
+                                    "availability": "在庫あり。"})
+    assert out["seller_no_listing"] is False
+    assert out["seller_label"] == "販売元：不明"
+    # non-direct known (old cache) out of stock stays unknown pending name fill
+    out = normalize_catalog_record({**base, "is_amazon_direct": False,
+                                    "availability": "現在在庫切れです。"})
+    assert out["seller_no_listing"] is False
+    assert out["seller_label"] == "販売元：不明"
