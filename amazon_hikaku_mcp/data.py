@@ -136,6 +136,8 @@ def _seller_fields(*sources: dict) -> dict:
     name = ""
     direct = None
     as_of = ""
+    has_listing = None
+    availability = ""
     for src in sources:
         if not isinstance(src, dict):
             continue
@@ -148,15 +150,35 @@ def _seller_fields(*sources: dict) -> dict:
                     break
         if not as_of:
             as_of = str(src.get("seller_as_of") or src.get("sellerAsOf") or "").strip()
+        if has_listing is None:
+            for key in ("has_listing", "hasListing"):
+                if isinstance(src.get(key), bool):
+                    has_listing = src[key]
+                    break
+        if not availability:
+            availability = str(src.get("availability") or "")
     if name and direct is None:
         direct = name == "Amazon.co.jp"
     if not name and direct is True:
         name = "Amazon.co.jp"
     known = bool(name)
+    # 出品なし（取得済みで listings なし）は未取得の不明と区別する。
+    # has_listing を持たない旧データは、直販判定も無く在庫切れ表示のものを
+    # 出品なしとみなす。seller_unknown はどちらも True のまま（公式とは言えない）。
+    out_of_stock = any(
+        marker in availability
+        for marker in ("在庫切れ", "取り扱いできません", "ご注文を承っておりません", "ご購入いただけません")
+    )
+    no_listing = not known and (
+        has_listing is False or (has_listing is None and direct is None and out_of_stock)
+    )
     if known:
         label = f"販売元：{name}" + ("（Amazon直販）" if direct else "")
         date_label = _price_date_label(as_of)
         label += f"（{date_label}時点）" if date_label else "（取得時点不明）"
+    elif no_listing:
+        date_label = _price_date_label(as_of)
+        label = "販売元：出品なし" + (f"（{date_label}時点）" if date_label else "")
     else:
         label = "販売元：不明"
     return {
@@ -164,6 +186,7 @@ def _seller_fields(*sources: dict) -> dict:
         "is_amazon_direct": direct if known else None,
         "seller_as_of": as_of or None,
         "seller_unknown": not known,
+        "seller_no_listing": no_listing,
         "seller_label": label,
     }
 
