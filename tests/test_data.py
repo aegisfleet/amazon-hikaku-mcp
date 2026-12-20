@@ -1536,7 +1536,7 @@ def test_latest_and_investigated_price_fields():
     assert summary["price_label"] == "参考価格 3,091円（2026年12月20日時点）"
     assert summary["investigated_price"] == 3980
     assert summary["investigated_price_as_of"] == "2026-12-01"
-    assert summary["investigated_price_label"] == "調査時価格 3,980円（2026年12月01日調査時点）"
+    assert summary["investigated_price_label"] == "調査時価格 3,980円（2026年12月01日調査時点）、調査時比-22.3%"
     assert summary["price_change_from_investigated_pct"] == -22.3
     # compact でも数値と日付は保持される
     compact = product_summary(products[0], detail="compact")
@@ -1576,3 +1576,21 @@ def test_investigated_price_from_mcp_products_and_deals_camel():
     assert deal["price_as_of"] == "2026-12-20T10:00:00+09:00"
     assert deal["investigated_price"] == 5980
     assert deal["price_change_from_investigated_pct"] == -33.4
+
+
+def test_previous_price_distinguished_from_investigated():
+    out = normalize_catalog_record(
+        {
+            "asin": "B000TEST10",
+            "title": "未調査商品",
+            "price": 2980,
+            "previous_price": 3480,
+            "price_changed_at": "2026-12-19T00:00:00+09:00",
+            "price_as_of": "2026-12-20T00:00:00+09:00",
+            "availability": "在庫あり。",
+        }
+    )
+    assert out["previous_price"] == 3480
+    assert "直前価格 3,480円" in out["previous_price_label"]
+    assert "investigated_price" not in out
+    assert "調査時点価格" in out["note"] and "別物" in out["note"]

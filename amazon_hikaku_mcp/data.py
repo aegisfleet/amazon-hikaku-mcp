@@ -269,6 +269,9 @@ def normalize_catalog_record(raw: dict) -> dict:
         "note": (
             "この商品は amazon-hikaku.com の調査対象外です。スコア・評価はありません。"
             "価格は price_as_of 時点の参考値で、最新の価格は Amazon で確認してください。"
+            "previous_price がある場合は直前に観測した価格（price_changed_at に"
+            "現在価格へ変わった）であり、調査時点価格（investigated_price、調査済み"
+            "商品のみ）とは別物です。"
         ),
     }
     out.update(_seller_fields(raw))
@@ -290,6 +293,10 @@ def normalize_catalog_record(raw: dict) -> dict:
         out["savings_percentage"] = _int(savings)
     if raw.get("previous_price") is not None:
         out["previous_price"] = _int(raw["previous_price"])
+        changed_label = _price_date_label(raw.get("price_changed_at"))
+        out["previous_price_label"] = f"直前価格 {out['previous_price']:,}円" + (
+            f"（{changed_label}に現在価格へ変更）" if changed_label else ""
+        )
     if raw.get("price_changed_at"):
         out["price_changed_at"] = raw["price_changed_at"]
     return out
@@ -1159,13 +1166,14 @@ def product_summary(record: dict, detail: str = "full") -> dict:
     }
     if investigated_price:
         inv_date_label = _price_date_label(investigated_as_of)
-        summary["investigated_price_label"] = f"調査時価格 {investigated_price:,}円" + (
+        label = f"調査時価格 {investigated_price:,}円" + (
             f"（{inv_date_label}調査時点）" if inv_date_label else "（調査時点）"
         )
         if record["price"]:
-            summary["price_change_from_investigated_pct"] = round(
-                (record["price"] - investigated_price) / investigated_price * 100, 1
-            )
+            pct = round((record["price"] - investigated_price) / investigated_price * 100, 1)
+            summary["price_change_from_investigated_pct"] = pct
+            label += f"、調査時比{pct:+.1f}%"
+        summary["investigated_price_label"] = label
     if detail != "compact":
         summary["description"] = record["description"]
         summary["image"] = record["image"]
@@ -2247,8 +2255,12 @@ class DataStore:
                 "出典として必ずそのまま含めること。リンクのない商品紹介は不完全な回答になる。"
             )
             base["display_note"] = (
-                "各商品の紹介には score_label（独自スコア）と price_label（価格）を"
-                "必ず併記すること。スコアも価格もない紹介は不完全な回答になる。"
+                "各商品の紹介には score_label（独自スコア）と price_label（現在価格）"
+                "を必ず併記すること。スコアも価格もない紹介は不完全な回答になる。"
+                "investigated_price_label（調査時価格）は通常は併記不要で、"
+                "price_change_from_investigated_pct の絶対値が大きい場合（目安±20%以上）"
+                "にのみ、スコア・コストパフォーマンス評価の前提価格が変わっている旨と"
+                "あわせて示すこと。調査時価格を現在価格として提示しないこと。"
             )
         base.update(extra)
         return base

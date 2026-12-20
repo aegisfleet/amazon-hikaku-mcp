@@ -32,7 +32,7 @@ Amazon Japan の商品について、独自スコア（0〜100点）、価格、
 
 データの範囲と鮮度:
 - 検索対象は amazon-hikaku.com が調査・蓄積した商品だけであり、Amazon.co.jp の全商品ではない。ヒットしないことは、Amazon にその商品が存在しないことを意味しない。候補が少ないときは、調査データ自体の選択肢が少ない旨も伝えること。
-- 価格は2種類返る。price は最新価格で、price_as_of がその取得時点。investigated_price は調査日（investigated_price_as_of、日付精度）時点の価格であり、現在価格として提示しないこと。調査時からの変化率は price_change_from_investigated_pct（符号付き%）。スコア・評価・所見は各商品の last_investigated（調査日）時点の内容。data_fetched_at はこのサーバーがサイトのデータを取得した時刻で、価格の更新時刻そのものではない。価格は変動し得るため、最新価格・在庫は詳細ページでの最終確認を案内すること。
+- 価格は2種類返る。price は最新価格で、price_as_of がその取得時点。investigated_price は調査日（investigated_price_as_of、日付精度）時点の価格であり、現在価格として提示しないこと。調査時からの変化率は price_change_from_investigated_pct（符号付き%）。提示は現在価格（price_label）を主とし、investigated_price_label（調査時価格）は変化率の絶対値が大きい場合（目安±20%以上）にのみ、スコア・コストパフォーマンス評価の前提価格が変わっている旨とあわせて示すこと。採点根拠（score_rationale）や pros の文章中にも調査時点の価格が埋め込まれていることがあるため、文章中の価格を現在価格として引用しないこと。previous_price は未調査商品の get_price でのみ返る直前に観測した価格（price_changed_at に現在価格へ変わった）で、調査時点価格とは別物。previous_price が get_price の未調査分だけなのは、直前価格がカタログシャード（ASIN単位で取得）にしか収録されておらず、検索・詳細が使うインデックスには含まれていないため。スコア・評価・所見は各商品の last_investigated（調査日）時点の内容。data_fetched_at はこのサーバーがサイトのデータを取得した時刻で、価格の更新時刻そのものではない。価格は変動し得るため、最新価格・在庫は詳細ページでの最終確認を案内すること。
 - 販売元は seller_name / is_amazon_direct / seller_as_of（販売元情報の取得時点）で返る。is_amazon_direct: true は Amazon.co.jp 直販のみを指し、メーカー公式ストア等の販売元は seller_name で示され直販とは区別される。seller_unknown: true の商品は販売元が確定できていないので、公式販売・公式の値下げとは言わないこと。seller_no_listing: true は取得時点で出品が無かったもので、販売元未取得とは区別される（この場合も公式販売とは言えない）。販売元は価格より変わりやすいため、seller_as_of の時点を併記し、購入直前は詳細ページ／Amazon での最終確認を案内すること。
 
 利用上の指針:
@@ -308,6 +308,11 @@ async def get_price(asin_or_url: str) -> dict:
     サイトのキャッシュデータから価格の参考値（取得日時つき）を返す。
     調査済み・未調査とも、セール中だった場合は deal_badge（セール
     バッジ）と savings_percentage（割引率）が付くことがある。
+    調査済みは price（最新価格）+ price_as_of と investigated_price
+    （調査日時点の価格、現在価格ではない）の双方を返す。未調査で
+    previous_price がある場合は直前に観測した価格であり、調査時点
+    価格とは別物（直前価格はカタログシャードにしか無いため、この
+    ツールの未調査分でのみ返る）。
     「この商品いくら？」という価格だけを知りたい相談のためのツール。
     """
     await store.ensure_fresh()
