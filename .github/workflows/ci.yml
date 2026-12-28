@@ -18,9 +18,11 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies (locked)
         run: uv sync --locked
-      - name: Run unit tests
-        run: uv run --with pytest pytest tests/ -q
-      - name: Import smoke (catches SDK breaking changes)
-        run: uv run python -c "from amazon_hikaku_mcp.server import build_app; build_app(); print('app ok')"
+      - name: Run unit and MCP HTTP protocol integration tests
+        run: uv run --with pytest pytest tests/ -v
+      - name: Import smoke (server + verification scripts)
+        run: |
+          uv run python -c "from amazon_hikaku_mcp.server import build_app; build_app(); print('app ok')"
+          PYTHONPATH=. uv run python -c "import scripts.verify_live, scripts.smoke; print('scripts ok')"
       - name: Audit dependencies for known vulnerabilities
         run: uv run --with pip-audit pip-audit --skip-editable

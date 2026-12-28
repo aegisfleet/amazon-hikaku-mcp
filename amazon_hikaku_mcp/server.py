@@ -11,7 +11,7 @@ import time
 from collections import defaultdict, deque
 
 import uvicorn
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse
@@ -83,13 +83,9 @@ READONLY = ToolAnnotations(
 
 store = DataStore()
 
-mcp = FastMCP(
+mcp = MCPServer(
     "amazon-hikaku",
     instructions=INSTRUCTIONS,
-    stateless_http=True,
-    json_response=True,
-    host="0.0.0.0",
-    port=int(os.environ.get("PORT", "8080")),
 )
 
 
@@ -844,7 +840,11 @@ def build_app():
     # Core data warm-up starts on the first /mcp request without blocking
     # it, so health checks still answer immediately. The large
     # uninvestigated catalog loads only when a result actually needs it.
-    app = mcp.streamable_http_app()
+    app = mcp.streamable_http_app(
+        stateless_http=True,
+        json_response=True,
+        host="0.0.0.0",
+    )
     app.add_middleware(GuardMiddleware)
     return app
 

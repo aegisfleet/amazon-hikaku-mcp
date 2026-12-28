@@ -15,7 +15,7 @@ import time
 import urllib.request
 
 from mcp import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+from mcp.client.streamable_http import streamable_http_client
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else "https://mcp.amazon-hikaku.com"
 URL = BASE + "/mcp"
@@ -48,7 +48,7 @@ async def call(session, name, args):
 
 
 async def main() -> int:
-    async with streamablehttp_client(URL) as (read, write, _sid):
+    async with streamable_http_client(URL) as (read, write):
         async with ClientSession(read, write) as session:
             t0 = time.time()
             init = await session.initialize()
