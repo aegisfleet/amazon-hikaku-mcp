@@ -34,9 +34,9 @@ def payload(result) -> tuple[dict | None, int, bool]:
         if getattr(block, "type", None) == "text":
             text += block.text
     try:
-        return json.loads(text), len(text.encode()), bool(result.isError)
+        return json.loads(text), len(text.encode()), bool(result.is_error)
     except json.JSONDecodeError:
-        return None, len(text.encode()), bool(result.isError)
+        return None, len(text.encode()), bool(result.is_error)
 
 
 async def call(session, name, args):
@@ -53,7 +53,7 @@ async def main() -> int:
             t0 = time.time()
             init = await session.initialize()
             cold = time.time() - t0
-            print(f"initialize: {cold:.2f}s protocol={init.protocolVersion} server={init.serverInfo.name}")
+            print(f"initialize: {cold:.2f}s protocol={init.protocol_version} server={init.server_info.name}")
             check("initialize (cold incl.)", cold < 15, f"{cold:.2f}s")
 
             tools = await session.list_tools()
@@ -811,7 +811,7 @@ async def main() -> int:
                   for q in ["イヤホン", "マウス", "キーボード", "モニター", "充電器"]]
             )
             dt = time.time() - t0
-            ok = all(not o.isError for o in outs)
+            ok = all(not o.is_error for o in outs)
             check("E4 5x parallel search", ok, f"{dt:.2f}s total")
 
     failed = [r for r in results if not r[1]]
