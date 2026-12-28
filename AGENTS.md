@@ -4,7 +4,7 @@
 
 ## 構成
 
-- Python + FastMCP（Streamable HTTP、ステートレス、`json_response`）、Cloud Run 上で稼働
+- Python + MCPServer（mcp SDK v2）（Streamable HTTP、ステートレス、`json_response`）、Cloud Run 上で稼働
 - `amazon_hikaku_mcp/server.py`: 11ツール、instructions、ガード（ボディ64KB上限、IP単位 240 req/min）、`/health` と `/` のカスタムルート
 - `search_products` は total_count と facets（全件のブランド・カテゴリ・価格帯）も返す。AI が具体的な選択肢で絞り込みを聞き返すための材料なので、削らないこと
 - 検索の表記ゆれ吸収は data.py 側の仕組み（ブランド日英エイリアス `BRAND_ALIASES`、同義語グループ `SYNONYM_GROUPS`、関連度ソート、Sudachi 形態素照合）。自然な日本語クエリの取りこぼし対策なので、単純部分一致へ戻さないこと
@@ -44,7 +44,7 @@ gcloud run deploy amazon-hikaku-mcp --source . \
 
 ## 守るべき制約・ハマりどころ
 
-- **mcp SDK は `>=1.12,<2` にピン留め**。v2 で FastMCP が `MCPServer` に改名され API が変わった。v2 移行は手作業の判断事項で、Dependabot の semver-major は ignore 設定済み（`.github/dependabot.yml`）
+- **mcp SDK は `>=2.4,<3`（`MCPServer`）に移行済み**。`build_app()` で `stateless_http=True, json_response=True, host="0.0.0.0"` を渡して Cloud Run カスタムドメインの Host ヘッダを許可する。protocol 結合テスト（`tests/test_server_mcp.py`）で CI 検証する
 - **ヘルスチェックは `/health`**。`/healthz` は Cloud Run のフロントエンドに横取りされコンテナに届かない
 - データ取得クライアントは `trust_env=False` ＋ `HTTPS_PROXY` / `SSL_CERT_FILE` の明示読み。httpx の env 解釈は `NO_PROXY` の `[::1]` 形式エントリで落ちる環境があるため
 - `DESIGN.md` は**ローカル限定**（予算・運用事情を含むため .gitignore 済み、公開履歴からも除去済み）。コミットしないこと
